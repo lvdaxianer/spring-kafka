@@ -6,7 +6,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
-### Added
+
+### Changed
+- 为20个面试题添加测试用例代码到README.md (384f966)
+
 - 为20个面试题实现添加单元测试 (71ff66f)
 
 ### Added

@@ -2,6 +2,223 @@
 
 基于 Spring Boot 3.2 + Spring Kafka 3.1 的电商场景消息系统，提供完整的订单消息生产与消费流程。
 
+---
+
+# 🆕 新人入门指南（必读）
+
+## 一句话介绍这个项目
+
+这是一个**电商订单消息系统**，用Kafka消息队列来处理订单相关的业务，比如：
+- 用户下单后通知仓库备货
+- 支付成功后通知物流发货
+- 订单状态变更时通知用户
+
+就像一个**订单调度中心**，负责协调各个业务系统之间的消息传递。
+
+---
+
+## 🗂️ 项目结构一览（新人必看）
+
+```
+src/main/java/com/ecommerce/kafka/
+├── EcommerceKafkaApplication.java    # 🚀 项目入口（启动类）
+├── config/                        # ⚙️ 配置类（Kafka相关配置）
+│   ├── KafkaProducerConfig        # 生产者配置（怎么发消息）
+│   ├── KafkaConsumerConfig        # 消费者配置（怎么收消息）
+│   └── KafkaTopicConfig          # Topic配置（消息主题）
+├── producer/                      # 📤 生产者（发送消息）
+│   └── OrderMessageProducer       # 订单消息生产者
+├── consumer/                     # 📥 消费者（接收消息）
+│   ├── OrderMessageConsumer      # 订单消息消费者
+│   ├── InventoryMessageConsumer  # 库存消息消费者
+│   ├── PaymentMessageConsumer    # 支付消息消费者
+│   └── ShippingMessageConsumer  # 物流消息消费者
+├── service/                     # 🏢 业务服务（处理业务逻辑）
+│   ├── OrderService             # 订单服务
+│   ├── InventoryService         # 库存服务（面试题2）
+│   ├── PaymentService           # 支付服务（面试题3）
+│   ├── ShippingService          # 物流服务（面试题4）
+│   ├── CouponService           # 优惠券服务（面试题5）
+│   ├── PointsService           # 积分服务（面试题6）
+│   ├── NotificationService     # 通知服务（面试题7）
+│   ├── ProductService           # 商品服务
+│   ├── UserBehaviorService     # 用户行为分析（面试题13）
+│   ├── RealTimeStatisticsService # 实时统计（面试题15）
+│   ├── TransactionService       # 分布式事务（面试题1）
+│   ├── DistributedLockService   # 分布式锁（面试题16）
+│   ├── MessageRetryService     # 消息重试（面试题20）
+│   └── MessageMonitorService   # 消息监控（面试题18）
+├── model/                       # 📝 数据模型（消息格式）
+│   ├── OrderMessage            # 订单消息
+│   ├── InventoryMessage        # 库存消息
+│   ├── PaymentMessage          # 支付消息
+│   ├── ShippingMessage         # 物流消息
+│   ├── CouponMessage           # 优惠券消息
+│   ├── PointsMessage           # 积分消息
+│   ├── NotificationMessage     # 通知消息
+│   ├── ProductMessage          # 商品消息
+│   └── UserBehaviorLog        # 用户行为日志
+├── dlq/                        # 💀 死信队列（处理失败的消息）
+│   ├── DeadLetterQueueService  # 死信队列服务
+│   ├── DlqRetryService        # 死信重试服务
+│   └── DlqProgressManager     # 重试进度管理
+├── util/                       # 🛠️ 工具类
+│   ├── IdempotentManager      # 幂等性管理器
+│   └── JsonUtils              # JSON工具
+└── exception/                 # ⚠️ 异常处理
+    ├── OrderException         # 订单异常
+    └── GlobalExceptionHandler  # 全局异常处理器
+```
+
+---
+
+## 🔑 核心概念（新人必须理解）
+
+### 1. 什么是Kafka？
+Kafka就像一个**消息邮局**：
+- **Producer（生产者）**：寄信人，把消息寄出去
+- **Consumer（消费者）**：收信人，从邮局取信
+- **Topic（主题）**：就像信箱，一个Topic对应一类消息
+- **Partition（分区）**：把一个大信箱分成多个小信箱，提高并发
+
+### 2. 什么是消息生产者？
+```java
+// 就像寄信
+kafkaTemplate.send("订单主题", "订单ID", 订单消息);
+```
+
+### 3. 什么是消息消费者？
+```java
+// 就像收信
+@KafkaListener(topics = "订单主题")
+public void receive(订单消息) {
+    // 处理订单
+}
+```
+
+---
+
+## 🚀 如何启动项目
+
+### 1. 启动Kafka（需要先安装Docker）
+```bash
+cd deploy
+docker-compose up -d
+```
+
+### 2. 运行项目
+```bash
+mvn spring-boot:run
+```
+
+### 3. 运行测试
+```bash
+mvn test
+```
+
+---
+
+## 🔄 消息流转流程（新人必看）
+
+```
+用户下单
+    ↓
+【OrderMessageProducer】生成订单消息
+    ↓
+【Kafka Topic】消息队列
+    ↓
+【OrderMessageConsumer】消费订单消息
+    ↓
+    ├→ 【OrderService】处理订单业务
+    ├→ 【InventoryService】扣减库存
+    ├→ 【PaymentService】处理支付
+    └→ 【ShippingService】处理物流
+```
+
+---
+
+## 📞 各模块调用关系（新人必看）
+
+### 主流程：订单处理
+```
+入口: EcommerceKafkaApplication
+    ↓
+配置: KafkaProducerConfig / KafkaConsumerConfig
+    ↓
+生产者: OrderMessageProducer.sendOrder()
+    ↓
+消息队列: Kafka (Topic: ecommerce-order)
+    ↓
+消费者: OrderMessageConsumer.consume()
+    ↓
+业务处理: OrderService / InventoryService / PaymentService
+    ↓
+失败处理: DeadLetterQueueService (写入DLQ)
+```
+
+### 分布式事务流程（面试题1）
+```
+TransactionService.executeOrderTransaction()
+    ↓
+kafkaTemplate.executeInTransaction() ← 开启事务
+    ├→ 发送订单消息 → order-topic
+    ├→ 发送库存消息 → inventory-topic
+    └→ 发送支付消息 → payment-topic
+    ↓
+processLocalBusiness() ← 本地业务处理
+```
+
+---
+
+## 🎯 快速定位代码指南
+
+| 我想找... | 去哪里找 |
+|-----------|---------|
+| 项目入口 | `EcommerceKafkaApplication.java` |
+| Kafka配置 | `config/KafkaProducerConfig.java`, `config/KafkaConsumerConfig.java` |
+| 怎么发消息 | `producer/OrderMessageProducer.java` |
+| 怎么收消息 | `consumer/OrderMessageConsumer.java` |
+| 订单业务逻辑 | `service/OrderServiceImpl.java` |
+| 库存扣减逻辑 | `service/InventoryService.java` (面试题2) |
+| 支付处理逻辑 | `service/PaymentService.java` (面试题3) |
+| 消息格式定义 | `model/OrderMessage.java` 等 |
+| 失败了怎么办 | `dlq/DeadLetterQueueService.java` |
+| 幂等性处理 | `util/IdempotentManager.java` |
+
+---
+
+## 📚 面试题对应的代码位置
+
+| 面试题 | 核心代码位置 |
+|--------|-------------|
+| 1. Kafka事务 | `service/TransactionService.java` |
+| 2. 库存扣减 | `service/InventoryService.java` |
+| 3. 支付回调 | `service/PaymentService.java` |
+| 4. 物流通知 | `service/ShippingService.java` |
+| 5. 优惠券发放 | `service/CouponService.java` |
+| 6. 会员积分 | `service/PointsService.java` |
+| 7. 消息通知 | `service/NotificationService.java` |
+| 13. 用户行为分析 | `service/UserBehaviorService.java` |
+| 15. 实时统计 | `service/RealTimeStatisticsService.java` |
+| 16. 分布式锁 | `service/DistributedLockService.java` |
+| 18. 消息监控 | `service/MessageMonitorService.java` |
+| 20. 消息重试 | `service/MessageRetryService.java` |
+
+---
+
+## ✅ 测试用例位置
+
+| 测试内容 | 测试类位置 |
+|---------|-----------|
+| 订单服务测试 | `src/test/java/.../OrderServiceTest.java` |
+| 库存服务测试 | `src/test/java/.../InventoryServiceTest.java` |
+| 支付服务测试 | `src/test/java/.../PaymentServiceTest.java` |
+| 所有测试 | `mvn test` |
+
+---
+
+# 下面是详细文档...
+
 ## 技术栈
 
 | 组件 | 版本 |
