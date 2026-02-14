@@ -1,0 +1,53 @@
+server:
+  port: 8080
+
+spring:
+  application:
+    name: ecommerce-kafka-test
+
+  kafka:
+    bootstrap-servers: ${spring.embedded.kafka.brokers:localhost:9092}
+
+    producer:
+      key-serializer: org.apache.kafka.common.serialization.StringSerializer
+      value-serializer: org.springframework.kafka.support.serializer.JsonSerializer
+      acks: all
+      retries: 3
+      enable-idempotence: true
+      max-in-flight-requests-per-connection: 5
+
+    consumer:
+      key-deserializer: org.apache.kafka.common.serialization.StringDeserializer
+      value-deserializer: org.springframework.kafka.support.serializer.JsonDeserializer
+      group-id: ecommerce-order-group-test
+      enable-auto-commit: false
+      auto-offset-reset: earliest
+      properties:
+        spring.json.trusted.packages: "*"
+        spring.json.value.default.type: com.ecommerce.kafka.model.OrderMessage
+
+    listener:
+      ack-mode: manual_immediate
+      concurrency: 3
+      missing-topics-fatal: false
+
+app:
+  kafka:
+    topic:
+      order: ecommerce-order-test
+      order-status: ecommerce-order-status-test
+      dead-letter: ecommerce-order-dlq-test
+      idempotent: ecommerce-order-idempotent-test
+      replicas: 1
+      min-insync-replicas: "1"
+    consumer:
+      max-retry: 3
+      retry-interval: 1000
+    idempotent:
+      expire-seconds: 3600
+
+logging:
+  level:
+    root: warn
+    com.ecommerce.kafka: debug
+    org.apache.kafka: warn

@@ -1,0 +1,188 @@
+server:
+  port: 8080
+
+spring:
+  application:
+    name: ecommerce-kafka
+
+  kafka:
+    bootstrap-servers: localhost:19092,localhost:19093,localhost:19094
+
+    # ==================== 生产者配置 ====================
+    # 保证全链路消息不丢失的关键配置：
+    # 1. acks=all: 所有ISR副本都确认后才认为消息发送成功
+    # 2. retries: 发送失败时自动重试
+    # 3. enable.idempotence=true: 开启幂等性，防止消息重复
+    # 4. max.in.flight.requests.per.connection=5: 配合幂等性使用
+    # ====================================================
+    producer:
+      # 消息序列化配置
+      key-serializer: org.apache.kafka.common.serialization.StringSerializer
+      value-serializer: org.springframework.kafka.support.serializer.JsonSerializer
+
+      #acks=all: Leader和所有ISR副本都确认后才认为发送成功，保证消息不丢失
+      acks: all
+      # 发送失败时无限重试，直到成功或超时
+      retries: 2147483647
+      # 重试间隔，100ms
+      retry-backoff-ms: 100
+      # 开启幂等性生产者，防止网络重试导致消息重复
+      # 幂等性生产者会为每条消息分配序列号，Broker端去重
+      enable-idempotence: true
+      # 最大并发请求数，配合enable-idempotence=true使用时，最大可设为5
+      # 超过5会导致幂等性失效
+      max-in-flight-requests-per-connection: 5
+      # 批量发送大小，16KB
+      batch-size: 16384
+      # 批量发送等待时间，5ms
+      linger-ms: 5
+      # 生产者缓冲区大小，32MB
+      buffer-memory: 33554432
+      # 请求超时时间，30秒
+      request-timeout-ms: 30000
+      # 交付超时时间，120秒（包括重试时间）
+      delivery-timeout-ms: 120000
+
+      # Spring Kafka 扩展配置
+      properties:
+        # 消息压缩类型，none不压缩
+        compression.type: none
+        # 最大阻塞时间，超过则抛出异常
+        max.block.ms: 60000
+
+    # ==================== 消费者配置 ====================
+    # 保证消息幂等性和顺序性的关键配置：
+    # 1. enable.auto.commit=false: 手动提交offset，确保处理成功后再提交
+    # 2. auto.offset.reset=earliest: 从最早的消息开始消费
+    # 3. max.poll.records: 单次拉取最大消息数，控制消费速度
+    # 4. isolation.level=read_committed: 只读取已提交的消息
+    # ====================================================
+    consumer:
+      # 消息反序列化配置
+      key-deserializer: org.apache.kafka.common.serialization.StringDeserializer
+      value-deserializer: org.springframework.kafka.support.serializer.JsonDeserializer
+
+      # 消费者组ID，同一组内的消费者共同消费Topic
+      group-id: ecommerce-order-group
+      # 手动提交offset，确保业务处理成功后再提交
+      # 如果auto-commit=true，可能在消息处理失败前就提交了offset，导致消息丢失
+      enable-auto-commit: false
+      # 当没有初始offset或offset无效时，从最早的记录开始消费
+      # earliest: 从最早开始
+      # latest: 从最新开始
+      # none: 抛出异常
+      auto-offset-reset: earliest
+      # 单次poll最大拉取消息数，控制消费速度，避免一次拉取过多导致处理超时
+      max-poll-records: 100
+      # poll间隔最大时间，超过此时间未poll会触发rebalance
+      max-poll-interval-ms: 300000
+      # 心跳间隔，3秒
+      heartbeat-interval-ms: 3000
+      # 会话超时时间，10秒，超过此时间未发送心跳则认为消费者失效
+      session-timeout-ms: 10000
+      # 隔离级别，read_committed只读取已提交的事务消息
+      isolation-level: read_committed
+
+      # Spring Kafka 扩展配置
+      properties:
+        # JsonDeserializer 配置：信任所有包（仅用于开发环境，生产环境应指定具体包）
+        spring.json.trusted.packages: "*"
+        # 消费者尝试连接Broker的最长时间
+        default.api.timeout.ms: 60000
+
+    # ==================== 监听器配置 ====================
+    listener:
+      # 手动提交模式：MANUAL_IMMEDIATE 表示处理完成后立即提交
+      # MANUAL: 手动提交，但不一定是立即
+      # BATCH: 批量处理完成后自动提交
+      # RECORD: 每条记录处理完成后自动提交
+      # COUNT: 处理指定数量后自动提交
+      # COUNT_TIME: 处理指定数量或时间后自动提交
+      ack-mode: manual_immediate
+      # 并发消费者数量，每个Topic分区对应一个消费者线程
+      concurrency: 3
+      # 消费者自动启动
+      auto-startup: true
+      # 批量消费模式
+      type: single
+      # 错误处理：当消费失败时，直接抛出异常，进入错误处理流程
+      missing-topics-fatal: false
+
+  # JSON序列化配置
+  jackson:
+    serialization:
+      write-dates-as-timestamps: false
+      indent-output: true
+    deserialization:
+      fail-on-unknown-properties: false
+    default-property-inclusion: non_null
+    date-format: yyyy-MM-dd HH:mm:ss
+    time-zone: Asia/Shanghai
+
+# ==================== 应用自定义配置 ====================
+app:
+  kafka:
+    # Topic配置
+    topic:
+      # 订单Topic
+      order: ecommerce-order
+      # 订单状态变更Topic
+      order-status: ecommerce-order-status
+      # 死信队列Topic
+      dead-letter: ecommerce-order-dlq
+      # 幂等性记录Topic（用于去重）
+      idempotent: ecommerce-order-idempotent
+    # 消费者配置
+    consumer:
+      # 消费重试次数
+      max-retry: 3
+      # 重试间隔（毫秒）
+      retry-interval: 1000
+    # 幂等性配置
+    idempotent:
+      # 幂等性记录过期时间（秒），默认24小时
+      expire-seconds: 86400
+    # 死信队列配置
+    dlq:
+      # 死信队列文件存储目录
+      directory: ./logs/dlq
+      # 死信队列文件前缀
+      file-prefix: dlq-
+      # 死信队列文件后缀
+      file-suffix: .log
+      # 最大重试次数，超过此次数的消息写入死信队列
+      max-retry: 3
+      # 进度文件目录（默认为{directory}/progress）
+      progress-directory: 
+      # 终极失败文件目录（默认为{directory}/exhausted）
+      exhausted-directory:
+      # 重试配置
+      retry:
+        # 是否启用定时重试
+        enabled: true
+        # 定时任务cron表达式（默认每5分钟执行一次）
+        cron: "0 0/5 * * * ?"
+        # 最大重试次数，超过此次数转移到终极失败文件
+        max-count: 3
+        # 每次重试处理的批量大小
+        batch-size: 100
+
+# ==================== 日志配置 ====================
+logging:
+  level:
+    root: info
+    com.ecommerce.kafka: debug
+    org.apache.kafka: warn
+    org.springframework.kafka: warn
+  pattern:
+    console: "%d{yyyy-MM-dd HH:mm:ss.SSS} [%thread] %-5level %logger{36} - %msg%n"
+
+# ==================== Actuator健康检查配置 ====================
+management:
+  endpoints:
+    web:
+      exposure:
+        include: health,info,metrics
+  endpoint:
+    health:
+      show-details: always
