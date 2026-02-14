@@ -1462,243 +1462,410 @@ public class TransactionalConsumer {
 ### 面试问题
 如何在Kafka中实现延迟消息（例如订单30分钟后自动取消）？
 
-### 解答要点
+### 延迟消息概述
 
-#### 方案1：时间轮算法
-- 使用时间轮（Timing Wheel）管理延迟任务
-- 适用于秒级到分钟级的延迟
-- 精度高，性能好
+延迟消息是指消息在指定的时间点或延迟时间后才被消费者处理。在电商场景中，延迟消息常用于：
+- 订单超时自动取消
+- 支付超时提醒
+- 物流状态延迟通知
+- 评价提醒
+- 优惠券过期提醒
 
-#### 方案2：单独延时主题 + 定时扫描
-- 消息发送到专门的延时Topic
-- 定时扫描到期消息
-- 实现简单，但有延迟
+### 三种实现方案对比（分布式环境）
 
-#### 方案3：外部延迟队列（重点）
-**什么是外部延迟队列？**
+| 特性 | 方案1：时间轮算法 | 方案2：延时主题+定时扫描 | 方案3：外部延迟队列(Redis) |
+|------|------------------|------------------------|-------------------------|
+| **精度** | 毫秒级 | 秒级（依赖扫描频率） | 毫秒级 |
+| **性能** | 极高 | 中 | 高 |
+| **复杂度** | 中 | 低 | 低 |
+| **可靠性** | 一般（内存存储） | 一般（Kafka持久化） | 高（Redis持久化） |
+| **分布式支持** | ✅ Redis ZSET | ✅ Kafka消费者组 | ✅ Redis集群 |
+| **消息持久化** | ✅ Redis | ✅ Kafka | ✅ Redis |
+| **实现难度** | 中等 | 简单 | 简单 |
+| **适用场景** | 高并发、低延迟 | 简单场景 | 需要高可靠、精确延迟 |
 
-外部延迟队列是指使用**Redis、数据库、Zookeeper等外部组件**来存储延迟消息，而不是依赖Kafka本身的功能。
+### 分布式环境关键点
 
-**常见实现方式：**
+#### 分布式时间轮（Redis实现）
+- 使用Redis ZSET替代内存存储
+- 每个槽位对应一个ZSET key
+- 使用Redis分布式锁保证同一时刻只有一个实例扫描
+- 支持多实例部署，自动负载均衡
 
-| 组件 | 原理 | 优点 | 缺点 |
-|------|------|------|------|
-| **Redis** | 利用Redis的过期键事件或ZSET有序集合 | 性能高，支持精确延迟 | 需要额外依赖 |
-| **数据库** | 定时扫描数据库中的延迟消息 | 简单可靠 | 性能较低 |
-| **RabbitMQ** | 本身支持延迟消息 | 功能完善 | 需要额外消息队列 |
-| **DelayQueue** | Java内置的延迟队列 | 无需额外组件 | 单机 |
+#### 分布式延时主题（Kafka消费者组）
+- 消息存储在Kafka分区中（天然分布式）
+- 使用消费者组实现负载均衡
+- 多个消费者实例自动分配分区
+- Kafka副本机制保证高可用
 
-**Redis延迟队列原理：**
+#### 分布式外部延迟队列（Redis）
+- 使用Redis ZSET存储消息
+- 使用Redis SET实现消息处理锁（防止重复处理）
+- 实例ID标识，支持追踪消息处理来源
+- 支持Redis集群部署
+
+---
+
+### 方案1：时间轮算法（Time Wheel）- 分布式版
+
+#### 原理
+
+时间轮是一种**O(1)**时间复杂度的延迟任务调度算法，类似于时钟的指针转动机制：
+
 ```
-1. 发送延迟消息时：
-   - 将消息存入Redis的ZSET（有序集合）
-   - score = 执行时间戳（当前时间 + 延迟时间）
-
-2. 消费时：
-   - 定时查询ZSET中已到期的消息（score <= 当前时间）
-   - 将消息发送到Kafka或直接处理
-
-3. 优点：
-   - 支持精确延迟（毫秒级）
-   - 支持分布式（Redis集群）
-   - 消息持久化
-   - 性能高
+┌─────────────────────────────────────────────────────┐
+│                  时间轮结构                          │
+│  ┌───┬───┬───┬───┬───┬───┬───┐                    │
+│  │ 0 │ 1 │ 2 │ 3 │...│58 │59 │  ← 60个槽位        │
+│  └───┴───┴───┴───┴───┴───┴───┘                    │
+│    ↑                                             │
+│    └── 当前指针位置                                │
+│                                                     │
+│  每个槽位代表1秒，60个槽位组成一圈                  │
+│  任务根据延迟时间计算应落入的槽位                   │
+└─────────────────────────────────────────────────────┘
 ```
 
-### 代码实现 - 外部延迟队列（Redis实现）
+#### 核心概念
+
+1. **槽位（Slot）**：时间轮被分成固定数量的槽位，每个槽位代表一个时间单位
+2. **指针（Pointer）**：当前时间对应的槽位位置，每隔固定时间移动一次
+3. **圈数（Round）**：任务需要等多圈才能被执行
+
+#### 优缺点
+
+**优点**：
+- 插入和删除操作时间复杂度为**O(1)**
+- 无需遍历所有任务，效率极高
+- 适合海量延迟消息场景
+- 内存占用小
+
+**缺点**：
+- 消息存储在内存，重启会丢失
+- 需要维护额外的槽位数据结构
+- 时间精度取决于槽位大小
+- 不支持消息持久化
+
+#### 代码实现（分布式版）
+
+> 代码已更新为分布式版本，使用Redis ZSET存储，支持多实例部署。
 
 ```java
 /**
- * 外部延迟队列服务 - 基于Redis实现
- * 使用Redis ZSET实现延迟消息
+ * 分布式时间轮延迟队列服务
+ * 面试题11：延迟消息 - 方案1：时间轮算法（分布式版）
+ *
+ * 分布式实现原理：
+ * - 使用Redis ZSET存储时间轮数据，替代内存存储
+ * - 每个槽位对应一个ZSET key
+ * - 使用Redis Lua脚本保证原子性操作
+ * - 支持多实例部署，自动负载均衡
+ */
+@Service
+public class TimeWheelDelayQueueService {
+
+    private static final int WHEEL_SIZE = 60;
+    private static final String WHEEL_SLOT_KEY_PREFIX = "delay:wheel:slot:";
+    private static final String WHEEL_TASK_KEY_PREFIX = "delay:wheel:task:";
+    private static final String WHEEL_LOCK_KEY = "delay:wheel:lock:";
+
+    private final StringRedisTemplate redisTemplate;
+
+    /**
+     * 添加延迟任务（分布式版）
+     */
+    public void addDelayTask(String topic, String key, Object message, long delayMs) {
+        String taskId = key + "-" + System.currentTimeMillis();
+        long executeTime = System.currentTimeMillis() + delayMs;
+        String messageJson = JsonUtils.toJson(message);
+
+        int slot = calculateSlot(executeTime);
+
+        String slotKey = WHEEL_SLOT_KEY_PREFIX + slot;
+        redisTemplate.opsForZSet().add(slotKey, taskId, executeTime);
+    }
+
+    /**
+     * 扫描并处理到期任务（使用分布式锁）
+     */
+    @Scheduled(fixedDelay = 1000)
+    public void scanAndProcessExpiredTasks() {
+        // 使用分布式锁保证只有一个实例执行
+        String lockKey = WHEEL_LOCK_KEY + slot;
+        Boolean acquired = redisTemplate.opsForValue()
+                .setIfAbsent(lockKey, "scanner", 1, TimeUnit.SECONDS);
+
+        if (Boolean.TRUE.equals(acquired)) {
+            // 执行扫描逻辑
+        }
+    }
+}
+        }
+    }
+
+    /**
+     * 启动时间轮（每秒tick一次）
+     */
+    private void startTimeWheel() {
+        scheduler.scheduleAtFixedRate(() -> tick(), 0, TICK_MS, TimeUnit.MILLISECONDS);
+    }
+}
+```
+
+---
+
+### 方案2：延时主题 + 定时扫描 - 分布式版
+
+#### 原理
+
+将消息发送到专门的延时Topic，然后使用定时任务扫描到期的消息并转发到目标Topic。**分布式版使用Kafka消费者组实现多实例负载均衡**。
+
+```
+┌─────────────────────────────────────────────────────────────────┐
+│              分布式延时主题架构（Kafka消费者组）                   │
+│                                                                 │
+│   生产者                  Kafka延时Topic           消费者组        │
+│     │                       │                       │           │
+│     │  send(delay=30min)   │                       │           │
+│     │──────────────────────>│  partition0           │           │
+│     │                       │──────────────────────>│ 实例1     │
+│     │                       │  partition1           │           │
+│     │                       │──────────────────────>│ 实例2     │
+│     │                       │  partition2           │           │
+│     │                       │──────────────────────>│ 实例3     │
+│     │                       │                       │           │
+└─────────────────────────────────────────────────────────────────┘
+```
+
+#### 两种实现方式
+
+**方式1：单延时Topic**
+- 所有延迟消息发送到同一个Topic
+- 消息内容包含执行时间
+- 消费者根据执行时间判断是否处理
+
+**方式2：分段时间Topic**
+- 按延迟时间分段创建多个Topic
+- 如：`delay-1min`、`delay-5min`、`delay-30min`、`delay-1hour`
+- 消费者只监听较短时间内到期的Topic
+
+#### 优缺点
+
+**优点**：
+- 基于Kafka原生功能，实现简单
+- 消息可靠存储在Kafka中
+- 可利用Kafka的分区和副本机制
+- 支持消息重试和死信队列
+- 无需额外组件
+
+**缺点**：
+- 有一定的延迟精度问题（取决于扫描频率）
+- 需要额外的Topic和消费者资源
+- 消息需要在Kafka中长时间存储
+- 不适合海量延迟消息场景
+
+#### 代码实现
+
+```java
+/**
+ * 延时主题+定时扫描延迟队列服务
+ * 面试题11：延迟消息 - 方案2：单独延时主题 + 定时扫描
+ */
+@Service
+public class ScheduledTopicDelayQueueService {
+
+    private static final String DELAY_TOPIC_PREFIX = "delay-";
+    private final ConcurrentHashMap<String, WaitingMessage> waitingMessages;
+
+    /**
+     * 发送延迟消息到延时Topic
+     */
+    public void sendToDelayTopic(String topic, String key, Object message, long delayMs) {
+        String messageId = key + "-" + System.currentTimeMillis();
+        long executeTime = System.currentTimeMillis() + delayMs;
+        String messageJson = JsonUtils.toJson(message);
+
+        WaitingMessage waitingMessage = new WaitingMessage(messageId, topic, key, messageJson, executeTime);
+        waitingMessages.put(messageId, waitingMessage);
+    }
+
+    /**
+     * 定时扫描并处理到期的延迟消息（每秒执行）
+     */
+    @Scheduled(fixedDelay = 1000)
+    public void scanAndProcessExpiredMessages() {
+        long now = System.currentTimeMillis();
+
+        for (Map.Entry<String, WaitingMessage> entry : waitingMessages.entrySet()) {
+            WaitingMessage message = entry.getValue();
+
+            if (message.getExecuteTime() <= now) {
+                processExpiredMessage(message);
+                waitingMessages.remove(entry.getKey());
+            }
+        }
+    }
+
+    /**
+     * 处理到期的消息，转发到目标Topic
+     */
+    private void processExpiredMessage(WaitingMessage message) {
+        kafkaTemplate.send(message.getTargetTopic(), message.getKey(), message.getMessageJson());
+    }
+}
+```
+
+---
+
+### 方案3：外部延迟队列（Redis ZSET）- 分布式版
+
+#### 原理
+
+使用Redis的ZSET（有序集合）存储延迟消息，通过score（分数）存储执行时间戳，定时扫描到期的消息。**分布式版使用Redis分布式锁保证消息只被处理一次**。
+
+```
+┌─────────────────────────────────────────────────────────────────┐
+│              分布式Redis延迟队列架构（分布式锁）                  │
+│                                                                 │
+│   实例A                    Redis                    实例B       │
+│  ┌─────┐                 ┌─────┐                 ┌─────┐       │
+│  │Scan │◄────────┬──────►│Lock │◄────────┬─────►│Scan │       │
+│  └─────┘          │       └─────┘          │       └─────┘       │
+│      │            │            │            │            │         │
+│      │            │            ▼            │            │         │
+│      │            │      ┌─────────┐       │            │         │
+│      │            └─────►│ ZSET   │◄───────┘            │         │
+│      │                   └─────────┘                      │         │
+│      │                        │                           │         │
+│      │                        ▼                           │         │
+│      │                   ┌─────────┐                     │         │
+│      └──────────────────►│ Kafka  │◄─────────────────────┘         │
+│                          └─────────┘                               │
+└─────────────────────────────────────────────────────────────────┘
+```
+│     │───────────────────────>│                       │           │
+│     │                       │                       │           │
+│     │                       │    ZRANGEBYSCORE      │           │
+│     │                       │<──────────────────────│           │
+│     │                       │──────────────────────>│           │
+│     │                       │    (expired messages) │           │
+│     │                       │                       │           │
+│     │                       │      send to Kafka    │           │
+│     │                       │──────────────────────────────>   │
+│     │                       │                       │           │
+│     │                       │    ZREM               │           │
+│     │                       │──────────────────────>│           │
+│     │                       │                       │           │
+└─────────────────────────────────────────────────────────────────┘
+```
+
+#### Redis ZSET 操作
+
+1. **添加延迟消息**：`ZADD delay:queue {score: executeTime, member: messageJson}`
+2. **查询到期消息**：`ZRANGEBYSCORE delay:queue 0 {currentTime}`
+3. **移除消息**：`ZREM delay:queue {member}`
+
+#### 优缺点
+
+**优点**：
+- 高性能：Redis操作是O(logN)
+- 支持分布式：Redis支持集群部署
+- 消息持久化：消息存储在Redis中
+- 支持精确延迟：毫秒级精度
+- 支持消息取消和查询
+
+**缺点**：
+- 需要额外依赖Redis
+- Redis重启可能导致消息丢失（需配置持久化）
+- 不适合超大批量延迟消息
+
+#### 代码实现
+
+```java
+/**
+ * 外部延迟队列服务 - 基于Redis ZSET实现
+ * 面试题11：延迟消息 - 方案3：外部延迟队列
  */
 @Service
 public class ExternalDelayQueueService {
 
-    @Autowired
-    private StringRedisTemplate redisTemplate;
-
-    @Autowired
-    private KafkaTemplate<String, Object> kafkaTemplate;
-
-    private static final String DELAY_QUEUE_KEY = "delay:queue:";
+    private static final String DELAY_QUEUE_KEY_PREFIX = "delay:queue:";
+    private final StringRedisTemplate redisTemplate;
+    private final KafkaTemplate<String, Object> kafkaTemplate;
 
     /**
-     * 添加延迟消息
-     * 将消息存入Redis ZSET，score为执行时间戳
-     *
-     * @param topic     目标Topic
-     * @param key       消息Key
-     * @param message   消息内容
-     * @param delayMs   延迟毫秒数
+     * 添加延迟消息到Redis ZSET
      */
     public void addDelayMessage(String topic, String key, Object message, long delayMs) {
-        
-        // 生成唯一ID
-        String messageId = UUID.randomUUID().toString();
-        
-        // 计算执行时间戳
+        String messageId = key + "-" + System.currentTimeMillis();
         long executeTime = System.currentTimeMillis() + delayMs;
-        
-        // 消息内容（JSON）
         String messageJson = JsonUtils.toJson(message);
-        
-        // 存入Redis ZSET
-        String queueKey = DELAY_QUEUE_KEY + topic;
-        redisTemplate.opsForZSet().add(queueKey, messageId + "|" + key + "|" + messageJson, executeTime);
-        
-        log.info("添加延迟消息: topic={}, key={}, delay={}ms, executeTime={}", 
-                topic, key, delayMs, executeTime);
+
+        String queueKey = DELAY_QUEUE_KEY_PREFIX + topic;
+        String messageValue = messageId + "|" + key + "|" + messageJson;
+
+        redisTemplate.opsForZSet().add(queueKey, messageValue, executeTime);
     }
 
     /**
-     * 扫描并处理到期的延迟消息
-     * 定时执行此方法
+     * 扫描并处理到期的延迟消息（每秒执行）
      */
-    public void scanAndProcessDelayMessages(String topic) {
-        
-        String queueKey = DELAY_QUEUE_KEY + topic;
-        long now = System.currentTimeMillis();
-        
-        // 查询到期的消息
-        Set<ZSetOperations.TypedTuple<String>> expiredMessages = 
-                redisTemplate.opsForZSet().rangeByScoreWithScores(queueKey, 0, now, 0, 100);
-        
-        if (expiredMessages == null || expiredMessages.isEmpty()) {
-            return;
-        }
-        
-        for (ZSetOperations.TypedTuple<String> tuple : expiredMessages) {
-            String value = tuple.getValue();
-            
-            try {
-                // 解析消息
+    @Scheduled(fixedDelay = 1000)
+    public void scanAndProcessDelayMessages() {
+        for (String topic : Arrays.asList("order-topic", "payment-topic")) {
+            String queueKey = DELAY_QUEUE_KEY_PREFIX + topic;
+            long now = System.currentTimeMillis();
+
+            Set<ZSetOperations.TypedTuple<String>> expiredMessages =
+                    redisTemplate.opsForZSet().rangeByScoreWithScores(queueKey, 0, now, 0, 100);
+
+            for (ZSetOperations.TypedTuple<String> tuple : expiredMessages) {
+                String value = tuple.getValue();
                 String[] parts = value.split("\\|", 3);
                 String messageId = parts[0];
                 String key = parts[1];
                 String messageJson = parts[2];
-                
-                // 发送到Kafka
-                kafkaTemplate.send(topic, key, messageJson).get();
-                
-                // 从ZSET中移除
+
+                kafkaTemplate.send(topic, key, messageJson);
                 redisTemplate.opsForZSet().remove(queueKey, value);
-                
-                log.info("处理延迟消息成功: topic={}, key={}", topic, key);
-                
-            } catch (Exception e) {
-                log.error("处理延迟消息失败: value={}, error={}", value, e.getMessage());
-            }
-        }
-    }
-
-    /**
-     * 订单延迟取消场景
-     * 订单创建后30分钟未支付，自动取消
-     */
-    public void scheduleOrderCancel(String orderId, long delayMinutes) {
-        
-        OrderMessage cancelMessage = new OrderMessage();
-        cancelMessage.setOrderId(orderId);
-        cancelMessage.setStatus(OrderStatus.CANCELLED);
-        
-        // 添加30分钟延迟消息
-        addDelayMessage("order-topic", orderId, cancelMessage, delayMinutes * 60 * 1000);
-    }
-
-    /**
-     * 定时任务 - 每秒扫描一次
-     */
-    @Scheduled(fixedDelay = 1000)
-    public void processDelayMessages() {
-        scanAndProcessDelayMessages("order-topic");
-        scanAndProcessDelayMessages("payment-topic");
-    }
-}
-```
-
-### 代码实现 - 数据库延迟队列（备选）
-
-```java
-/**
- * 基于数据库的延迟队列
- * 适用于简单场景
- */
-@Service
-public class DatabaseDelayQueueService {
-
-    @Autowired
-    private JdbcTemplate jdbcTemplate;
-
-    @Autowired
-    private KafkaTemplate<String, Object> kafkaTemplate;
-
-    /**
-     * 添加延迟消息到数据库
-     */
-    public void addDelayMessage(String topic, String key, String message, long delayMs) {
-        
-        long executeTime = System.currentTimeMillis() + delayMs;
-        
-        String sql = "INSERT INTO delay_messages (topic, message_key, message, execute_time, status) " +
-                "VALUES (?, ?, ?, ?, 'PENDING')";
-        
-        jdbcTemplate.update(sql, topic, key, message, new Timestamp(executeTime));
-        
-        log.info("添加延迟消息到数据库: topic={}, executeTime={}", topic, executeTime);
-    }
-
-    /**
-     * 扫描并处理到期的消息
-     */
-    @Scheduled(fixedDelay = 5000)
-    public void scanExpiredMessages() {
-        
-        String sql = "SELECT id, topic, message_key, message FROM delay_messages " +
-                "WHERE execute_time <= ? AND status = 'PENDING' LIMIT 100";
-        
-        List<Map<String, Object>> messages = jdbcTemplate.queryForList(sql, System.currentTimeMillis());
-        
-        for (Map<String, Object> msg : messages) {
-            try {
-                Long id = (Long) msg.get("id");
-                String topic = (String) msg.get("topic");
-                String key = (String) msg.get("message_key");
-                String message = (String) msg.get("message");
-                
-                // 发送到Kafka
-                kafkaTemplate.send(topic, key, message).get();
-                
-                // 更新状态
-                jdbcTemplate.update("UPDATE delay_messages SET status = 'PROCESSED' WHERE id = ?", id);
-                
-            } catch (Exception e) {
-                log.error("处理延迟消息失败", e);
             }
         }
     }
 }
 ```
 
-### 三种方案对比
-
-| 特性 | 时间轮 | 外部延迟队列(Redis) | 延时主题+扫描 |
-|------|--------|-------------------|-------------|
-| 精度 | 毫秒级 | 毫秒级 | 秒级 |
-| 性能 | 高 | 高 | 中 |
-| 复杂度 | 中 | 低 | 低 |
-| 可靠性 | 一般 | 高（持久化） | 一般 |
-| 分布式 | 难 | 易（Redis集群） | 易 |
-| 适用场景 | 高并发、低延迟 | 需要持久化、高可靠 | 简单场景 |
+---
 
 ### 面试加分回答
 
-> "延迟消息的实现有多种方案：
-> 1. **时间轮**：适用于高频、低延迟场景，但消息存储在内存，重启会丢失
-> 2. **外部延迟队列**：使用Redis ZSET或数据库存储，可靠性高，推荐使用Redis方案
-> 3. **延时主题**：实现简单但精度较低
-> 
-> 我推荐**Redis延迟队列方案**，通过ZSET的score实现精确延迟，支持分布式，性能高，且消息持久化不丢失。"
+> "延迟消息的实现有多种方案，我分别介绍：
+>
+> **方案1：时间轮算法**
+> - 适用于高频、低延迟场景
+> - 优点：O(1)插入删除，性能极高
+> - 缺点：消息存储在内存，重启会丢失
+>
+> **方案2：延时主题+定时扫描**
+> - 适用于简单场景
+> - 优点：基于Kafka原生功能，实现简单
+> - 缺点：精度依赖扫描频率，不适合高并发
+>
+> **方案3：外部延迟队列（推荐）**
+> - 使用Redis ZSET实现
+> - 优点：支持精确延迟、高可靠、可分布式
+> - 缺点：需要额外依赖Redis
+>
+> 在实际项目中，我推荐**Redis延迟队列方案**，通过ZSET的score实现精确延迟，性能高且消息持久化不丢失。"
+
+---
+
+### 代码位置
+
+| 方案 | 服务类 | 测试类 |
+|------|--------|--------|
+| 时间轮算法 | `TimeWheelDelayQueueService.java` | `TimeWheelDelayQueueServiceTest.java` |
+| 延时主题+扫描 | `ScheduledTopicDelayQueueService.java` | `ScheduledTopicDelayQueueServiceTest.java` |
+| 外部延迟队列(Redis) | `ExternalDelayQueueService.java` | `ExternalDelayQueueServiceTest.java`
 
 ---
 

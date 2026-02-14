@@ -48,6 +48,12 @@
             <version>${spring-kafka.version}</version>
         </dependency>
 
+        <!-- Spring Data Redis: 用于外部延迟队列Redis实现 -->
+        <dependency>
+            <groupId>org.springframework.boot</groupId>
+            <artifactId>spring-boot-starter-data-redis</artifactId>
+        </dependency>
+
         <!-- Commons Lang3: 提供字符串、对象、数组等工具方法，避免重复造轮子 -->
         <dependency>
             <groupId>org.apache.commons</groupId>

@@ -6,7 +6,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
-### Changed
+
+### Added
+- 面试题11延迟消息 - 外部延迟队列详解 (b8733c8)
+
 - 添加新人入门指南 (4b1d3f3)
 
 ### Changed
