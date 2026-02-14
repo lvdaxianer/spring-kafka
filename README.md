@@ -3810,6 +3810,745 @@ public class MessageRetryService {
 
 ---
 
+## 测试用例代码
+
+### 面试题1测试用例：Kafka事务
+
+```java
+/**
+ * 事务服务测试
+ * 面试题1：Kafka事务实现分布式事务
+ */
+@ExtendWith(MockitoExtension.class)
+class TransactionServiceTest {
+
+    @Mock
+    private KafkaTemplate<String, Object> kafkaTemplate;
+
+    @Mock
+    private OrderService orderService;
+
+    @Mock
+    private InventoryService inventoryService;
+
+    @Mock
+    private PaymentService paymentService;
+
+    @InjectMocks
+    private TransactionService transactionService;
+
+    /**
+     * 测试分布式事务执行成功
+     */
+    @Test
+    void testExecuteOrderTransaction_Success() {
+        // 准备测试数据
+        OrderMessage orderMessage = createOrderMessage();
+        InventoryMessage inventoryMessage = createInventoryMessage();
+        PaymentMessage paymentMessage = createPaymentMessage();
+
+        // Mock KafkaTemplate.executeInTransaction
+        when(kafkaTemplate.executeInTransaction(any())).thenAnswer(invocation -> true);
+
+        // 执行测试
+        boolean result = transactionService.executeOrderTransaction(
+                orderMessage, inventoryMessage, paymentMessage);
+
+        // 验证结果
+        assertTrue(result);
+        verify(orderService).createOrder(any(OrderMessage.class));
+    }
+}
+```
+
+### 面试题2测试用例：库存扣减
+
+```java
+/**
+ * 库存服务测试
+ * 面试题2：库存扣减（乐观锁防超卖）
+ */
+class InventoryServiceTest {
+
+    private InventoryService inventoryService;
+
+    @BeforeEach
+    void setUp() {
+        inventoryService = new InventoryService();
+        inventoryService.initInventory("PRODUCT-001", 100);
+    }
+
+    /**
+     * 测试库存扣减成功
+     */
+    @Test
+    void testDeductInventory_Success() {
+        boolean result = inventoryService.deductInventory("PRODUCT-001", 10, "ORDER-001", 0L);
+        
+        assertTrue(result);
+        assertEquals(90, inventoryService.getStock("PRODUCT-001"));
+    }
+
+    /**
+     * 测试库存不足
+     */
+    @Test
+    void testDeductInventory_InsufficientStock() {
+        boolean result = inventoryService.deductInventory("PRODUCT-001", 150, "ORDER-001", 0L);
+        
+        assertFalse(result);
+        assertEquals(100, inventoryService.getStock("PRODUCT-001"));
+    }
+
+    /**
+     * 测试乐观锁 - 版本号不匹配
+     */
+    @Test
+    void testDeductInventory_VersionMismatch() {
+        inventoryService.deductInventory("PRODUCT-001", 10, "ORDER-001", 0L);
+        
+        boolean result = inventoryService.deductInventory("PRODUCT-001", 10, "ORDER-002", 0L);
+        
+        assertFalse(result);
+    }
+}
+```
+
+### 面试题3测试用例：支付回调
+
+```java
+/**
+ * 支付服务测试
+ * 面试题3：支付回调（幂等性处理）
+ */
+class PaymentServiceTest {
+
+    private PaymentService paymentService;
+
+    @BeforeEach
+    void setUp() {
+        paymentService = new PaymentService();
+    }
+
+    /**
+     * 测试支付回调成功
+     */
+    @Test
+    void testProcessPaymentCallback_Success() {
+        PaymentMessage message = createPaymentMessage("ORDER-001", "PAY-001", 
+                PaymentMessage.STATUS_SUCCESS, 1L);
+
+        boolean result = paymentService.processPaymentCallback(message);
+
+        assertTrue(result);
+        assertEquals(PaymentMessage.STATUS_SUCCESS, paymentService.getPaymentStatus("ORDER-001"));
+    }
+
+    /**
+     * 测试重复通知（版本号相同）
+     */
+    @Test
+    void testProcessPaymentCallback_DuplicateWithSameVersion() {
+        PaymentMessage message1 = createPaymentMessage("ORDER-001", "PAY-001", 
+                PaymentMessage.STATUS_SUCCESS, 1L);
+        paymentService.processPaymentCallback(message1);
+
+        PaymentMessage message2 = createPaymentMessage("ORDER-001", "PAY-001", 
+                PaymentMessage.STATUS_SUCCESS, 1L);
+        boolean result = paymentService.processPaymentCallback(message2);
+
+        assertTrue(result); // 应该被忽略
+    }
+}
+```
+
+### 面试题4测试用例：物流通知
+
+```java
+/**
+ * 物流服务测试
+ * 面试题4：物流通知（消息驱动）
+ */
+class ShippingServiceTest {
+
+    private ShippingService shippingService;
+
+    @BeforeEach
+    void setUp() {
+        shippingService = new ShippingService();
+        shippingService.createShipping("ORDER-001", "SF");
+    }
+
+    /**
+     * 测试物流状态更新
+     */
+    @Test
+    void testProcessShippingUpdate_Shipped() {
+        ShippingMessage message = createShippingMessage("ORDER-001", 
+                ShippingMessage.STATUS_SHIPPED, 1L);
+
+        boolean result = shippingService.processShippingUpdate(message);
+
+        assertTrue(result);
+        
+        ShippingService.ShippingData shipping = shippingService.getShippingInfo("ORDER-001");
+        assertEquals(ShippingMessage.STATUS_SHIPPED, shipping.getStatus());
+    }
+
+    /**
+     * 测试版本号过低 - 忽略旧消息
+     */
+    @Test
+    void testProcessShippingUpdate_OldVersion() {
+        shippingService.processShippingUpdate(createShippingMessage("ORDER-001", 
+                ShippingMessage.STATUS_SHIPPED, 1L));
+
+        ShippingMessage message = createShippingMessage("ORDER-001", 
+                ShippingMessage.STATUS_IN_TRANSIT, 0L);
+
+        boolean result = shippingService.processShippingUpdate(message);
+
+        assertTrue(result); // 旧版本应该被忽略
+    }
+}
+```
+
+### 面试题5测试用例：优惠券发放
+
+```java
+/**
+ * 优惠券服务测试
+ * 面试题5：优惠券广播发放
+ */
+class CouponServiceTest {
+
+    private CouponService couponService;
+
+    @BeforeEach
+    void setUp() {
+        couponService = new CouponService();
+    }
+
+    /**
+     * 测试发放优惠券成功
+     */
+    @Test
+    void testIssueCoupon_Success() {
+        CouponMessage message = createCouponMessage("USER-001", "COUPON-001", 
+                CouponMessage.TYPE_CASH, new BigDecimal("10"));
+
+        boolean result = couponService.issueCoupon(message);
+
+        assertTrue(result);
+    }
+
+    /**
+     * 测试重复发放优惠券
+     */
+    @Test
+    void testIssueCoupon_Duplicate() {
+        CouponMessage message1 = createCouponMessage("USER-001", "COUPON-001", 
+                CouponMessage.TYPE_CASH, new BigDecimal("10"));
+        couponService.issueCoupon(message1);
+
+        CouponMessage message2 = createCouponMessage("USER-001", "COUPON-001", 
+                CouponMessage.TYPE_CASH, new BigDecimal("10"));
+        boolean result = couponService.issueCoupon(message2);
+
+        assertFalse(result); // 应该失败
+    }
+
+    /**
+     * 测试使用优惠券
+     */
+    @Test
+    void testUseCoupon_Success() {
+        CouponMessage message = createCouponMessage("USER-001", "COUPON-001", 
+                CouponMessage.TYPE_CASH, new BigDecimal("10"));
+        couponService.issueCoupon(message);
+
+        boolean result = couponService.useCoupon("USER-001", "COUPON-001", new BigDecimal("100"));
+
+        assertTrue(result);
+    }
+}
+```
+
+### 面试题6测试用例：会员积分
+
+```java
+/**
+ * 积分服务测试
+ * 面试题6：会员积分计算
+ */
+class PointsServiceTest {
+
+    private PointsService pointsService;
+
+    @BeforeEach
+    void setUp() {
+        pointsService = new PointsService();
+    }
+
+    /**
+     * 测试获取积分
+     */
+    @Test
+    void testProcessPointsMessage_Earn() {
+        PointsMessage message = createPointsMessage("USER-001", PointsMessage.TYPE_EARN, 100);
+
+        boolean result = pointsService.processPointsMessage(message);
+
+        assertTrue(result);
+        
+        PointsService.UserPoints userPoints = pointsService.getUserPoints("USER-001");
+        assertEquals(100, userPoints.getTotalPoints());
+    }
+
+    /**
+     * 测试扣减积分
+     */
+    @Test
+    void testProcessPointsMessage_Deduct() {
+        PointsMessage earnMessage = createPointsMessage("USER-001", PointsMessage.TYPE_EARN, 100);
+        pointsService.processPointsMessage(earnMessage);
+
+        PointsMessage deductMessage = createPointsMessage("USER-001", PointsMessage.TYPE_DEDUCT, 30);
+        boolean result = pointsService.processPointsMessage(deductMessage);
+
+        assertTrue(result);
+        
+        PointsService.UserPoints userPoints = pointsService.getUserPoints("USER-001");
+        assertEquals(70, userPoints.getTotalPoints());
+    }
+
+    /**
+     * 测试扣减积分 - 积分不足
+     */
+    @Test
+    void testProcessPointsMessage_Deduct_Insufficient() {
+        PointsMessage earnMessage = createPointsMessage("USER-001", PointsMessage.TYPE_EARN, 50);
+        pointsService.processPointsMessage(earnMessage);
+
+        PointsMessage deductMessage = createPointsMessage("USER-001", PointsMessage.TYPE_DEDUCT, 100);
+        boolean result = pointsService.processPointsMessage(deductMessage);
+
+        assertFalse(result);
+    }
+}
+```
+
+### 面试题7测试用例：消息通知
+
+```java
+/**
+ * 通知服务测试
+ * 面试题7：消息通知服务
+ */
+class NotificationServiceTest {
+
+    private NotificationService notificationService;
+
+    @BeforeEach
+    void setUp() {
+        notificationService = new NotificationService();
+    }
+
+    /**
+     * 测试发送短信通知
+     */
+    @Test
+    void testSendNotification_SMS() {
+        NotificationMessage message = createNotificationMessage("USER-001", NotificationMessage.CHANNEL_SMS);
+
+        boolean result = notificationService.sendNotification(message);
+
+        assertTrue(result);
+    }
+
+    /**
+     * 测试重复发送通知（幂等性）
+     */
+    @Test
+    void testSendNotification_Duplicate() {
+        NotificationMessage message1 = createNotificationMessage("USER-001", NotificationMessage.CHANNEL_SMS, "MSG-001");
+        notificationService.sendNotification(message1);
+
+        NotificationMessage message2 = createNotificationMessage("USER-001", NotificationMessage.CHANNEL_SMS, "MSG-001");
+        boolean result = notificationService.sendNotification(message2);
+
+        assertTrue(result); // 应该被跳过
+    }
+
+    /**
+     * 测试批量发送通知
+     */
+    @Test
+    void testBatchSendNotification() {
+        NotificationMessage[] messages = new NotificationMessage[]{
+                createNotificationMessage("USER-001", NotificationMessage.CHANNEL_SMS),
+                createNotificationMessage("USER-002", NotificationMessage.CHANNEL_EMAIL),
+                createNotificationMessage("USER-003", NotificationMessage.CHANNEL_PUSH)
+        };
+
+        int successCount = notificationService.batchSendNotification(messages);
+
+        assertEquals(3, successCount);
+    }
+}
+```
+
+### 面试题10测试用例：商品数据同步
+
+```java
+/**
+ * 商品服务测试
+ * 面试题10：商品数据同步
+ */
+class ProductServiceTest {
+
+    private ProductService productService;
+
+    @BeforeEach
+    void setUp() {
+        productService = new ProductService();
+    }
+
+    /**
+     * 测试创建商品
+     */
+    @Test
+    void testProcessProductMessage_Create() {
+        ProductMessage message = createProductMessage("PRODUCT-001", ProductMessage.STATUS_ONLINE, 1L);
+
+        boolean result = productService.processProductMessage(message);
+
+        assertTrue(result);
+        
+        List<ProductService.ProductData> products = productService.getProductsByCategory("CATEGORY-001");
+        assertEquals(1, products.size());
+    }
+
+    /**
+     * 测试下架商品
+     */
+    @Test
+    void testProcessProductMessage_Offline() {
+        ProductMessage createMsg = createProductMessage("PRODUCT-001", ProductMessage.STATUS_ONLINE, 1L);
+        productService.processProductMessage(createMsg);
+
+        ProductMessage offlineMsg = createProductMessage("PRODUCT-001", ProductMessage.STATUS_OFFLINE, 2L);
+        boolean result = productService.processProductMessage(offlineMsg);
+
+        assertTrue(result);
+        
+        List<ProductService.ProductData> products = productService.getProductsByCategory("CATEGORY-001");
+        assertEquals(0, products.size());
+    }
+
+    /**
+     * 测试版本号过低 - 跳过更新
+     */
+    @Test
+    void testProcessProductMessage_OldVersion() {
+        ProductMessage createMsg = createProductMessage("PRODUCT-001", ProductMessage.STATUS_ONLINE, 1L);
+        productService.processProductMessage(createMsg);
+
+        ProductMessage updateMsg = createProductMessage("PRODUCT-001", ProductMessage.STATUS_ONLINE, 0L);
+        boolean result = productService.processProductMessage(updateMsg);
+
+        assertTrue(result); // 应该被跳过
+    }
+}
+```
+
+### 面试题13测试用例：用户行为分析
+
+```java
+/**
+ * 用户行为分析服务测试
+ * 面试题13：用户行为分析
+ */
+class UserBehaviorServiceTest {
+
+    private UserBehaviorService userBehaviorService;
+
+    @BeforeEach
+    void setUp() {
+        userBehaviorService = new UserBehaviorService();
+    }
+
+    /**
+     * 测试处理用户浏览行为
+     */
+    @Test
+    void testProcessUserBehavior_View() {
+        UserBehaviorLog log = createBehaviorLog("USER-001", UserBehaviorLog.EVENT_VIEW);
+
+        boolean result = userBehaviorService.processUserBehavior(log);
+
+        assertTrue(result);
+    }
+
+    /**
+     * 测试获取事件统计
+     */
+    @Test
+    void testGetEventStatistics() {
+        userBehaviorService.processUserBehavior(createBehaviorLog("USER-001", UserBehaviorLog.EVENT_VIEW));
+        userBehaviorService.processUserBehavior(createBehaviorLog("USER-002", UserBehaviorLog.EVENT_VIEW));
+        userBehaviorService.processUserBehavior(createBehaviorLog("USER-003", UserBehaviorLog.EVENT_CLICK));
+
+        Map<String, Long> stats = userBehaviorService.getEventStatistics();
+
+        assertEquals(2, stats.get(UserBehaviorLog.EVENT_VIEW));
+        assertEquals(1, stats.get(UserBehaviorLog.EVENT_CLICK));
+    }
+
+    /**
+     * 测试计算转化率
+     */
+    @Test
+    void testCalculateConversionRate_WithPurchase() {
+        userBehaviorService.processUserBehavior(createBehaviorLog("USER-001", UserBehaviorLog.EVENT_VIEW));
+        userBehaviorService.processUserBehavior(createBehaviorLog("USER-001", UserBehaviorLog.EVENT_VIEW));
+        userBehaviorService.processUserBehavior(createBehaviorLog("USER-001", UserBehaviorLog.EVENT_PURCHASE));
+
+        double rate = userBehaviorService.calculateConversionRate("USER-001");
+
+        assertEquals(50.0, rate, 0.1);
+    }
+}
+```
+
+### 面试题15测试用例：实时统计
+
+```java
+/**
+ * 实时统计服务测试
+ * 面试题15：实时统计计算
+ */
+class RealTimeStatisticsServiceTest {
+
+    private RealTimeStatisticsService statisticsService;
+
+    @BeforeEach
+    void setUp() {
+        statisticsService = new RealTimeStatisticsService();
+    }
+
+    /**
+     * 测试记录订单统计
+     */
+    @Test
+    void testRecordOrder() {
+        statisticsService.recordOrder("ORDER-001", new BigDecimal("100.00"), "PAID");
+
+        long todayCount = statisticsService.getTodayOrderCount();
+        assertTrue(todayCount > 0);
+    }
+
+    /**
+     * 测试获取平均订单金额
+     */
+    @Test
+    void testGetAverageOrderAmount() {
+        statisticsService.recordOrder("ORDER-001", new BigDecimal("100.00"), "PAID");
+        statisticsService.recordOrder("ORDER-002", new BigDecimal("200.00"), "PAID");
+
+        BigDecimal avgAmount = statisticsService.getAverageOrderAmount();
+
+        assertEquals(new BigDecimal("150.00").setScale(2, BigDecimal.ROUND_HALF_UP), 
+                avgAmount.setScale(2, BigDecimal.ROUND_HALF_UP));
+    }
+
+    /**
+     * 测试计算QPS
+     */
+    @Test
+    void testCalculateQPS() {
+        statisticsService.recordOrder("ORDER-001", new BigDecimal("100.00"), "PAID");
+
+        double qps = statisticsService.calculateQPS();
+
+        assertTrue(qps >= 0);
+    }
+}
+```
+
+### 面试题16测试用例：分布式锁
+
+```java
+/**
+ * 分布式锁服务测试
+ * 面试题16：分布式锁
+ */
+class DistributedLockServiceTest {
+
+    private DistributedLockService lockService;
+
+    @BeforeEach
+    void setUp() {
+        lockService = new DistributedLockService();
+    }
+
+    /**
+     * 测试获取锁成功
+     */
+    @Test
+    void testTryLock_Success() {
+        boolean result = lockService.tryLock("ORDER-001", "USER-001", 5000L);
+
+        assertTrue(result);
+    }
+
+    /**
+     * 测试同一锁被其他持有者占用
+     */
+    @Test
+    void testTryLock_OtherOwner() {
+        lockService.tryLock("ORDER-001", "USER-001", 5000L);
+
+        boolean result = lockService.tryLock("ORDER-001", "USER-002", 5000L);
+
+        assertFalse(result);
+    }
+
+    /**
+     * 测试释放自己的锁
+     */
+    @Test
+    void testUnlock_OwnLock() {
+        lockService.tryLock("ORDER-001", "USER-001", 5000L);
+
+        boolean result = lockService.unlock("ORDER-001", "USER-001");
+
+        assertTrue(result);
+
+        boolean canAcquire = lockService.tryLock("ORDER-001", "USER-002", 5000L);
+        assertTrue(canAcquire);
+    }
+}
+```
+
+### 面试题18测试用例：消息积压监控
+
+```java
+/**
+ * 消息监控服务测试
+ * 面试题18：消息积压监控告警
+ */
+class MessageMonitorServiceTest {
+
+    private MessageMonitorService monitorService;
+
+    @BeforeEach
+    void setUp() {
+        monitorService = new MessageMonitorService();
+    }
+
+    /**
+     * 测试记录消费进度
+     */
+    @Test
+    void testRecordConsumption() {
+        assertDoesNotThrow(() -> 
+            monitorService.recordConsumption("order-topic", 100L)
+        );
+    }
+
+    /**
+     * 测试获取主题指标
+     */
+    @Test
+    void testGetTopicMetrics() {
+        monitorService.recordConsumption("order-topic", 100L);
+
+        var metrics = monitorService.getTopicMetrics("order-topic");
+
+        assertNotNull(metrics);
+    }
+
+    /**
+     * 测试获取消费速率
+     */
+    @Test
+    void testGetConsumptionRate() {
+        monitorService.recordConsumption("order-topic", 100L);
+
+        double rate = monitorService.getConsumptionRate("order-topic");
+
+        assertTrue(rate >= 0);
+    }
+}
+```
+
+### 面试题20测试用例：消息重试机制
+
+```java
+/**
+ * 消息重试服务测试
+ * 面试题20：消息重试机制
+ */
+class MessageRetryServiceTest {
+
+    @Mock
+    private KafkaTemplate<String, Object> kafkaTemplate;
+
+    private MessageRetryService retryService;
+
+    @BeforeEach
+    void setUp() {
+        retryService = new MessageRetryService(kafkaTemplate);
+    }
+
+    /**
+     * 测试添加重试任务
+     */
+    @Test
+    void testAddRetryTask() {
+        OrderMessage message = new OrderMessage();
+        message.setOrderId("ORDER-001");
+        message.setStatus(OrderStatus.PENDING);
+
+        assertDoesNotThrow(() -> 
+            retryService.addRetryTask("order-topic", "ORDER-001", message, "Test error")
+        );
+    }
+
+    /**
+     * 测试获取重试状态
+     */
+    @Test
+    void testGetRetryStatus() {
+        OrderMessage message = new OrderMessage();
+        message.setOrderId("ORDER-001");
+        retryService.addRetryTask("order-topic", "ORDER-001", message, "Test error");
+
+        var status = retryService.getRetryStatus();
+
+        assertNotNull(status);
+        assertTrue(status.containsKey("totalRetryRecords"));
+    }
+
+    /**
+     * 测试手动重试
+     */
+    @Test
+    void testManualRetry() {
+        OrderMessage message = new OrderMessage();
+        message.setOrderId("ORDER-001");
+        retryService.addRetryTask("order-topic", "ORDER-001", message, "Test error");
+
+        assertDoesNotThrow(() -> 
+            retryService.manualRetry("MSG-001")
+        );
+    }
+}
+```
+
+---
+
 ## 总结
 
 以上20个新面试题涵盖了商城高并发场景的核心问题：
