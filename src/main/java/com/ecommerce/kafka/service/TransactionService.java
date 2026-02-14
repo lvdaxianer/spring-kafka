@@ -78,21 +78,28 @@ public class TransactionService {
             // 开启Kafka事务
             kafkaTemplate.executeInTransaction(operations -> {
 
-                // 1. 发送订单创建消息
-                log.info("发送订单消息: orderId={}", orderMessage.getOrderId());
-                operations.send(orderTopic, orderMessage.getOrderId(), orderMessage)
-                        .get();
+                try {
+                    // 1. 发送订单创建消息
+                    log.info("发送订单消息: orderId={}", orderMessage.getOrderId());
+                    operations.send(orderTopic, orderMessage.getOrderId(), orderMessage)
+                            .get();
 
-                // 2. 发送库存扣减消息
-                log.info("发送库存消息: orderId={}, productId={}",
-                        inventoryMessage.getOrderId(), inventoryMessage.getProductId());
-                operations.send(inventoryTopic, inventoryMessage.getProductId(), inventoryMessage)
-                        .get();
+                    // 2. 发送库存扣减消息
+                    log.info("发送库存消息: orderId={}, productId={}",
+                            inventoryMessage.getOrderId(), inventoryMessage.getProductId());
+                    operations.send(inventoryTopic, inventoryMessage.getProductId(), inventoryMessage)
+                            .get();
 
-                // 3. 发送支付消息
-                log.info("发送支付消息: orderId={}", paymentMessage.getOrderId());
-                operations.send(paymentTopic, paymentMessage.getOrderId(), paymentMessage)
-                        .get();
+                    // 3. 发送支付消息
+                    log.info("发送支付消息: orderId={}", paymentMessage.getOrderId());
+                    operations.send(paymentTopic, paymentMessage.getOrderId(), paymentMessage)
+                            .get();
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                    throw new RuntimeException("发送消息被中断", e);
+                } catch (java.util.concurrent.ExecutionException e) {
+                    throw new RuntimeException("发送消息执行失败", e);
+                }
 
                 return true;
             });
@@ -174,9 +181,16 @@ public class TransactionService {
         try {
             kafkaTemplate.executeInTransaction(operations -> {
 
-                for (OrderMessage order : orders) {
-                    operations.send(orderTopic, order.getOrderId(), order)
-                            .get();
+                try {
+                    for (OrderMessage order : orders) {
+                        operations.send(orderTopic, order.getOrderId(), order)
+                                .get();
+                    }
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                    throw new RuntimeException("批量发送被中断", e);
+                } catch (java.util.concurrent.ExecutionException e) {
+                    throw new RuntimeException("批量发送执行失败", e);
                 }
 
                 return true;

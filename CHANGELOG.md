@@ -6,6 +6,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
+
 ### Added
+- 商城高并发Kafka场景 - 20个新面试题完整实现 (e54f4c9)
+
 - Spring Kafka 电商消息系统 - 20个面试场景完整实现 (7615f32)
 

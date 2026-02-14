@@ -92,17 +92,20 @@ public class PaymentService {
         PaymentData existingPayment = paymentStore.get(orderId);
         
         if (existingPayment != null) {
-            // 版本号检查，防止重复处理
+            // 版本号检查，防止重复处理（版本号相同或更低才忽略）
             if (version != null && version <= existingPayment.getVersion()) {
                 log.warn("支付消息版本过低，忽略: orderId={}, messageVersion={}, storedVersion={}", 
                         orderId, version, existingPayment.getVersion());
                 return true; // 返回true表示已处理
             }
             
-            // 状态检查，防止重复更新
+            // 状态检查 - 只有在版本号更高时才允许更新状态
             if (PaymentMessage.STATUS_SUCCESS.equals(existingPayment.getStatus())) {
-                log.warn("订单已支付，忽略重复回调: orderId={}", orderId);
-                return true;
+                // 如果新版本且需要从SUCCESS变为REFUNDED，应该允许
+                if (!PaymentMessage.STATUS_REFUNDED.equals(paymentMessage.getPaymentStatus())) {
+                    log.warn("订单已支付，忽略重复回调: orderId={}", orderId);
+                    return true;
+                }
             }
         }
 
