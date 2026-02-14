@@ -6,7 +6,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
-### Added
+
+### Changed
+- 添加Kafka知识点代码索引文档 (87e9467)
+
 - 面试题11延迟消息三种方案分布式实现 + Kafka事务补充 (a2afa8b)
 
 ### Added
