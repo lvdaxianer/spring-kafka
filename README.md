@@ -2421,16 +2421,1408 @@ public class PerformanceMonitor {
 
 ---
 
+# 第二部分：商城高并发Kafka使用场景与20个新面试题
+
+## 一、商城高并发Kafka使用场景梳理
+
+在电商系统中，Kafka作为核心的消息中间件，承担着异步通信、系统解耦、数据同步等重要职责。以下是商城高并发场景下Kafka的典型使用场景：
+
+### 1. 订单消息处理
+- **场景**：用户下单后，需要通知库存、支付、物流等多个系统
+- **实现**：`OrderMessageProducer` + `OrderMessageConsumer`
+- **关键点**：消息顺序性、幂等性
+
+### 2. 库存扣减
+- **场景**：下单时扣减商品库存，防止超卖
+- **实现**：`InventoryMessage` + `InventoryService` + `InventoryMessageConsumer`
+- **关键点**：乐观锁、分布式事务
+
+### 3. 支付回调
+- **场景**：第三方支付完成后，接收异步回调通知
+- **实现**：`PaymentMessage` + `PaymentService` + `PaymentMessageConsumer`
+- **关键点**：幂等性、消息去重
+
+### 4. 物流通知
+- **场景**：订单发货后，通知用户物流状态
+- **实现**：`ShippingMessage` + `ShippingService` + `ShippingMessageConsumer`
+- **关键点**：消息驱动、状态更新
+
+### 5. 优惠券发放
+- **场景**：新人注册、活动发放优惠券
+- **实现**：`CouponMessage` + `CouponService`
+- **关键点**：消息广播、海量用户
+
+### 6. 会员积分
+- **场景**：订单完成后发放积分、积分过期
+- **实现**：`PointsMessage` + `PointsService`
+- **关键点**：异步处理、积分计算
+
+### 7. 消息通知
+- **场景**：短信、邮件、推送通知
+- **实现**：`NotificationMessage` + `NotificationService`
+- **关键点**：多渠道、重试机制
+
+### 8. 异步下单
+- **场景**：下单操作异步化，提升用户体验
+- **实现**：订单消息异步写入队列
+- **关键点**：事务消息、本地消息表
+
+### 9. 订单状态变更
+- **场景**：订单状态流转通知各相关系统
+- **实现**：状态变更消息
+- **关键点**：状态机、顺序性
+
+### 10. 商品上架同步
+- **场景**：商品信息同步到搜索、推荐系统
+- **实现**：`ProductMessage` + `ProductService`
+- **关键点**：数据同步、实时性
+
+### 11. 促销活动
+- **场景**：活动开始/结束通知、优惠计算
+- **实现**：活动消息
+- **关键点**：消息广播、时效性
+
+### 12. 日志收集
+- **场景**：收集系统运行日志
+- **实现**：日志消息 -> ELK
+- **关键点**：海量数据、压缩传输
+
+### 13. 用户行为分析
+- **场景**：埋点上报、用户行为分析
+- **实现**：`UserBehaviorLog` + `UserBehaviorService`
+- **关键点**：实时分析、转化率
+
+### 14. 搜索推荐
+- **场景**：商品变更后实时更新搜索索引
+- **实现**：商品消息 -> Elasticsearch
+- **关键点**：实时同步、近实时
+
+### 15. 实时统计
+- **场景**：实时计算订单量、销售额等指标
+- **实现**：`RealTimeStatisticsService`
+- **关键点**：实时计算、窗口统计
+
+---
+
+# 20个新面试题（商城高并发场景）
+
+以下20个面试题是基于商城高并发场景的全新设计，与之前的面试题不重复。
+
+## 面试题1：Kafka事务实现分布式事务
+
+### 面试问题
+如何在Kafka中实现分布式事务？订单创建、库存扣减、支付处理如何保证原子性？
+
+### 解答要点
+1. **事务API**：使用`executeInTransaction`方法
+2. **事务ID**：配置`transactional.id`
+3. **幂等性**：开启`enable.idempotence`
+4. **隔离级别**：`read_committed`
+
+### 代码实现
+
+```java
+/**
+ * 分布式事务服务
+ * 使用Kafka事务保证多操作原子性
+ */
+@Service
+public class TransactionService {
+
+    @Autowired
+    private KafkaTemplate<String, Object> kafkaTemplate;
+
+    /**
+     * 执行分布式事务
+     * 订单创建 + 库存扣减 + 支付处理在同一事务中
+     */
+    public boolean executeOrderTransaction(OrderMessage orderMessage,
+            InventoryMessage inventoryMessage,
+            PaymentMessage paymentMessage) {
+
+        log.info("开始执行分布式事务: orderId={}", orderMessage.getOrderId());
+
+        try {
+            // 开启Kafka事务
+            kafkaTemplate.executeInTransaction(operations -> {
+
+                // 1. 发送订单消息
+                operations.send("order-topic", orderMessage.getOrderId(), orderMessage).get();
+
+                // 2. 发送库存扣减消息
+                operations.send("inventory-topic", inventoryMessage.getProductId(), inventoryMessage).get();
+
+                // 3. 发送支付消息
+                operations.send("payment-topic", paymentMessage.getOrderId(), paymentMessage).get();
+
+                return true;
+            });
+
+            // 本地业务处理
+            processLocalBusiness(orderMessage, inventoryMessage, paymentMessage);
+
+            log.info("分布式事务执行成功: orderId={}", orderMessage.getOrderId());
+            return true;
+
+        } catch (Exception e) {
+            log.error("分布式事务执行失败: orderId={}, error={}", orderMessage.getOrderId(), e.getMessage(), e);
+            return false;
+        }
+    }
+}
+
+/**
+ * 事务配置
+ */
+@Configuration
+public class KafkaTransactionConfig {
+    
+    @Bean
+    public ProducerFactory<String, Object> transactionProducerFactory() {
+        Map<String, Object> props = new HashMap<>();
+        props.put(ProducerConfig.BOOTSTRAP_SERVERS_CONFIG, "localhost:9092");
+        
+        // 事务ID，同一应用内必须唯一
+        props.put(ProducerConfig.TRANSACTIONAL_ID_CONFIG, "order-transaction-1");
+        
+        // 幂等性必须开启
+        props.put(ProducerConfig.ENABLE_IDEMPOTENCE_CONFIG, true);
+        
+        return new DefaultKafkaProducerFactory<>(props);
+    }
+}
+```
+
+---
+
+## 面试题2：库存扣减（乐观锁防超卖）
+
+### 面试问题
+如何保证库存不超卖？使用Kafka如何实现库存扣减？
+
+### 解答要点
+1. **乐观锁**：使用版本号防止并发问题
+2. **原子性扣减**：库存扣减必须是原子的
+3. **消息补偿**：扣减失败发送补偿消息
+
+### 代码实现
+
+```java
+/**
+ * 库存服务 - 使用乐观锁保证库存不超卖
+ */
+@Service
+public class InventoryService {
+
+    private final Map<String, InventoryData> inventoryStore = new ConcurrentHashMap<>();
+
+    static class InventoryData {
+        private Integer stock;
+        private Long version;
+
+        public InventoryData(Integer stock, Long version) {
+            this.stock = stock;
+            this.version = version;
+        }
+    }
+
+    /**
+     * 扣减库存 - 乐观锁实现
+     */
+    public boolean deductInventory(String productId, Integer quantity, String orderId, Long version) {
+        
+        InventoryData current = inventoryStore.get(productId);
+        
+        if (current == null) {
+            log.error("商品不存在: productId={}", productId);
+            return false;
+        }
+
+        // 乐观锁检查版本
+        if (version != null && !version.equals(current.getVersion())) {
+            log.warn("版本不匹配，库存扣减失败: productId={}", productId);
+            return false;
+        }
+
+        // 检查库存是否充足
+        if (current.getStock() < quantity) {
+            log.error("库存不足: productId={}, currentStock={}, required={}", 
+                    productId, current.getStock(), quantity);
+            return false;
+        }
+
+        // 扣减库存
+        int newStock = current.getStock() - quantity;
+        Long newVersion = current.getVersion() + 1;
+        
+        inventoryStore.put(productId, new InventoryData(newStock, newVersion));
+        
+        log.info("库存扣减成功: productId={}, newStock={}", productId, newStock);
+        
+        return true;
+    }
+}
+```
+
+---
+
+## 面试题3：支付回调（幂等性处理）
+
+### 面试问题
+支付回调如何处理重复通知？如何保证幂等性？
+
+### 解答要点
+1. **唯一标识**：使用支付单号作为唯一标识
+2. **状态检查**：已支付订单不再重复处理
+3. **版本号**：使用消息版本号防止乱序
+
+### 代码实现
+
+```java
+/**
+ * 支付服务 - 幂等性处理
+ */
+@Service
+public class PaymentService {
+
+    private final Map<String, PaymentData> paymentStore = new ConcurrentHashMap<>();
+
+    /**
+     * 处理支付回调 - 幂等性实现
+     */
+    public boolean processPaymentCallback(PaymentMessage paymentMessage) {
+        
+        String orderId = paymentMessage.getOrderId();
+        Long version = paymentMessage.getVersion();
+        
+        PaymentData existingPayment = paymentStore.get(orderId);
+        
+        if (existingPayment != null) {
+            // 版本号检查，防止重复处理
+            if (version != null && version <= existingPayment.getVersion()) {
+                log.warn("支付消息版本过低，忽略: orderId={}", orderId);
+                return true;
+            }
+            
+            // 状态检查，防止重复更新
+            if (PaymentMessage.STATUS_SUCCESS.equals(existingPayment.getStatus())) {
+                log.warn("订单已支付，忽略重复回调: orderId={}", orderId);
+                return true;
+            }
+        }
+
+        // 更新支付状态
+        PaymentData newPayment = new PaymentData(
+                orderId, paymentMessage.getAmount(), paymentMessage.getPaymentStatus(),
+                paymentMessage.getTransactionId(), version);
+        
+        paymentStore.put(orderId, newPayment);
+        
+        return true;
+    }
+}
+```
+
+---
+
+## 面试题4：物流通知（消息驱动）
+
+### 面试问题
+如何使用Kafka实现物流状态变更通知？
+
+### 解答要点
+1. **消息驱动**：物流状态变更通过消息驱动
+2. **状态追踪**：记录物流全链路状态
+3. **用户通知**：状态变更通知用户
+
+### 代码实现
+
+```java
+/**
+ * 物流服务 - 消息驱动实现
+ */
+@Service
+public class ShippingService {
+
+    /**
+     * 处理物流状态更新
+     */
+    public boolean processShippingUpdate(ShippingMessage shippingMessage) {
+        
+        String orderId = shippingMessage.getOrderId();
+        Long version = shippingMessage.getVersion();
+        
+        ShippingData existing = shippingStore.get(orderId);
+        
+        // 验证版本号，防止乱序
+        if (version != null && version <= existing.getVersion()) {
+            log.warn("物流消息版本过低: orderId={}", orderId);
+            return true;
+        }
+
+        // 更新物流状态
+        existing.setStatus(shippingMessage.getShippingStatus());
+        existing.setCurrentLocation(shippingMessage.getCurrentLocation());
+        existing.setVersion(version);
+        
+        shippingStore.put(orderId, existing);
+        
+        // 发送用户通知
+        sendShippingNotification(orderId, shippingMessage);
+        
+        return true;
+    }
+}
+```
+
+---
+
+## 面试题5：优惠券广播发放
+
+### 面试问题
+如何实现优惠券的批量发放？优惠券发放需要注意什么？
+
+### 解答要点
+1. **消息广播**：活动优惠券需要广播给所有用户
+2. **幂等发放**：防止重复发放
+3. **有效期管理**：优惠券有有效期
+
+### 代码实现
+
+```java
+/**
+ * 优惠券服务 - 批量发放
+ */
+@Service
+public class CouponService {
+
+    /**
+     * 批量发放优惠券 - 消息广播场景
+     */
+    public int batchIssueCoupon(String couponTemplateId, String[] userIds) {
+        
+        log.info("批量发放优惠券: templateId={}, userCount={}", couponTemplateId, userIds.length);
+        
+        int successCount = 0;
+        
+        for (String userId : userIds) {
+            CouponMessage message = new CouponMessage();
+            message.setMessageId("COUPON-" + System.currentTimeMillis() + "-" + userId);
+            message.setUserId(userId);
+            message.setCouponId(couponTemplateId + "-" + userId);
+            message.setCouponType(CouponMessage.TYPE_CASH);
+            message.setDiscountAmount(new BigDecimal("10"));
+            message.setValidFrom(LocalDateTime.now());
+            message.setValidTo(LocalDateTime.now().plusDays(30));
+            
+            if (issueCoupon(message)) {
+                successCount++;
+            }
+        }
+        
+        return successCount;
+    }
+}
+```
+
+---
+
+## 面试题6：会员积分计算
+
+### 面试问题
+如何使用Kafka实现会员积分的异步计算？
+
+### 解答要点
+1. **异步处理**：积分计算不阻塞主流程
+2. **积分规则**：不同行为获取不同积分
+3. **过期机制**：积分定期过期
+
+### 代码实现
+
+```java
+/**
+ * 积分服务 - 异步积分计算
+ */
+@Service
+public class PointsService {
+
+    /**
+     * 处理积分消息
+     */
+    public boolean processPointsMessage(PointsMessage pointsMessage) {
+        
+        String userId = pointsMessage.getUserId();
+        String pointsType = pointsMessage.getPointsType();
+        
+        switch (pointsType) {
+            case PointsMessage.TYPE_EARN:
+                return earnPoints(userId, pointsMessage.getPoints(), pointsMessage.getOrderId());
+            case PointsMessage.TYPE_DEDUCT:
+                return deductPoints(userId, pointsMessage.getPoints(), pointsMessage.getOrderId());
+            case PointsMessage.TYPE_EXPIRE:
+                return expirePoints(userId, pointsMessage.getPoints());
+            default:
+                return false;
+        }
+    }
+
+    private boolean earnPoints(String userId, Integer points, String orderId) {
+        UserPoints userPoints = userPointsStore.get(userId);
+        
+        if (userPoints == null) {
+            userPoints = new UserPoints(userId, points, points, 1L);
+        } else {
+            userPoints.setTotalPoints(userPoints.getTotalPoints() + points);
+            userPoints.setAvailablePoints(userPoints.getAvailablePoints() + points);
+        }
+        
+        userPointsStore.put(userId, userPoints);
+        
+        return true;
+    }
+}
+```
+
+---
+
+## 面试题7：消息通知服务
+
+### 面试问题
+如何设计一个通用的消息通知服务？支持短信、邮件、推送？
+
+### 解答要点
+1. **多渠道**：支持短信、邮件、APP推送
+2. **模板化**：使用消息模板
+3. **重试机制**：发送失败支持重试
+
+### 代码实现
+
+```java
+/**
+ * 通知服务 - 多渠道通知
+ */
+@Service
+public class NotificationService {
+
+    /**
+     * 发送通知
+     */
+    public boolean sendNotification(NotificationMessage notificationMessage) {
+        
+        String channel = notificationMessage.getChannel();
+        
+        // 根据渠道发送
+        switch (channel) {
+            case NotificationMessage.CHANNEL_SMS:
+                return sendSms(notificationMessage);
+            case NotificationMessage.CHANNEL_EMAIL:
+                return sendEmail(notificationMessage);
+            case NotificationMessage.CHANNEL_PUSH:
+                return sendPush(notificationMessage);
+            default:
+                return false;
+        }
+    }
+
+    /**
+     * 失败重试机制
+     */
+    public boolean retryFailedNotification(NotificationMessage message) {
+        
+        NotificationRecord record = notificationStore.get(message.getMessageId());
+        
+        if (record.getRetryCount() >= MAX_RETRY_COUNT) {
+            log.error("通知重试次数超限: messageId={}", message.getMessageId());
+            return false;
+        }
+        
+        record.setRetryCount(record.getRetryCount() + 1);
+        
+        return sendNotification(message);
+    }
+}
+```
+
+---
+
+## 面试题8：异步下单流程
+
+### 面试问题
+如何实现异步下单？下单流程如何拆分？
+
+### 解答要点
+1. **异步化**：下单操作不等待所有后续处理
+2. **消息驱动**：各环节通过消息驱动
+3. **最终一致性**：保证最终一致性
+
+### 代码实现
+
+```java
+/**
+ * 异步下单服务
+ */
+@Service
+public class AsyncOrderService {
+
+    @Autowired
+    private KafkaTemplate<String, Object> kafkaTemplate;
+
+    /**
+     * 异步下单
+     */
+    public String submitOrderAsync(OrderCreateRequest request) {
+        
+        // 1. 创建订单（待支付状态）
+        String orderId = createPendingOrder(request);
+        
+        // 2. 发送订单创建消息（异步）
+        OrderMessage orderMessage = buildOrderMessage(orderId, request);
+        kafkaTemplate.send("order-topic", orderId, orderMessage);
+        
+        // 3. 发送库存预扣消息
+        kafkaTemplate.send("inventory-topic", request.getProductId(), 
+                buildInventoryMessage(orderId, request));
+        
+        return orderId;
+    }
+}
+```
+
+---
+
+## 面试题9：订单状态流转
+
+### 面试问题
+订单状态变更如何保证有序性？如何实现状态机？
+
+### 解答要点
+1. **状态机**：定义状态流转规则
+2. **顺序消费**：同一订单消息有序
+3. **幂等处理**：防止重复处理
+
+### 代码实现
+
+```java
+/**
+ * 订单状态服务 - 状态机实现
+ */
+@Service
+public class OrderStatusService {
+
+    /**
+     * 状态转换校验
+     */
+    public boolean canTransition(OrderStatus from, OrderStatus to) {
+        
+        Map<OrderStatus, Set<OrderStatus>> transitions = new HashMap<>();
+        
+        transitions.put(OrderStatus.PENDING, 
+                Set.of(OrderStatus.PAID, OrderStatus.CANCELLED));
+        transitions.put(OrderStatus.PAID, 
+                Set.of(OrderStatus.SHIPPED, OrderStatus.CANCELLED));
+        transitions.put(OrderStatus.SHIPPED, 
+                Set.of(OrderStatus.DELIVERED));
+        transitions.put(OrderStatus.DELIVERED, 
+                Set.of(OrderStatus.COMPLETED));
+        
+        Set<OrderStatus> allowed = transitions.get(from);
+        
+        return allowed != null && allowed.contains(to);
+    }
+
+    /**
+     * 处理订单状态变更
+     */
+    public boolean processStatusChange(String orderId, OrderStatus newStatus, Long version) {
+        
+        OrderStatus currentStatus = getCurrentStatus(orderId);
+        
+        // 校验状态转换
+        if (!canTransition(currentStatus, newStatus)) {
+            log.error("非法状态转换: orderId={}, from={}, to={}", 
+                    orderId, currentStatus, newStatus);
+            return false;
+        }
+        
+        // 更新状态
+        return updateOrderStatus(orderId, newStatus, version);
+    }
+}
+```
+
+---
+
+## 面试题10：商品数据同步
+
+### 面试问题
+商品信息变更后如何同步到搜索、推荐系统？
+
+### 解答要点
+1. **消息驱动**：商品变更发送消息
+2. **多消费者**：搜索、推荐分别消费
+3. **实时性**：保证数据实时同步
+
+### 代码实现
+
+```java
+/**
+ * 商品服务 - 数据同步
+ */
+@Service
+public class ProductService {
+
+    /**
+     * 处理商品消息 - 同步到各系统
+     */
+    public boolean processProductMessage(ProductMessage productMessage) {
+        
+        String productId = productMessage.getProductId();
+        String status = productMessage.getStatus();
+        
+        switch (status) {
+            case ProductMessage.STATUS_ONLINE:
+                return createOrUpdateProduct(productMessage);
+            case ProductMessage.STATUS_OFFLINE:
+                return offlineProduct(productId);
+            case ProductMessage.STATUS_DELETED:
+                return deleteProduct(productId);
+            default:
+                return false;
+        }
+    }
+
+    /**
+     * 创建/更新商品
+     */
+    private boolean createOrUpdateProduct(ProductMessage productMessage) {
+        
+        ProductData product = new ProductData(
+                productMessage.getProductId(),
+                productMessage.getProductName(),
+                productMessage.getPrice(),
+                productMessage.getStock(),
+                productMessage.getStatus()
+        );
+        
+        productStore.put(productMessage.getProductId(), product);
+        
+        // 同步到搜索系统
+        syncToSearchEngine(productMessage);
+        
+        // 同步到推荐系统
+        syncToRecommendationEngine(productMessage);
+        
+        return true;
+    }
+}
+```
+
+---
+
+## 面试题11：促销活动通知
+
+### 面试问题
+大促期间如何处理海量促销活动消息？
+
+### 解答要点
+1. **消息广播**：活动开始/结束广播
+2. **限流降级**：系统压力大时降级
+3. **缓存预热**：提前缓存活动信息
+
+### 代码实现
+
+```java
+/**
+ * 活动服务 - 促销通知
+ */
+@Service
+public class PromotionService {
+
+    /**
+     * 活动开始通知
+     */
+    public void notifyPromotionStart(PromotionMessage message) {
+        
+        log.info("活动开始通知: promotionId={}", message.getPromotionId());
+        
+        // 1. 更新缓存
+        updatePromotionCache(message);
+        
+        // 2. 发送广播消息
+        kafkaTemplate.send("promotion-broadcast-topic", 
+                message.getPromotionId(), message);
+        
+        // 3. 通知各业务系统
+        notifyRelatedSystems(message);
+    }
+
+    /**
+     * 限流降级
+     */
+    public boolean checkRateLimit(String userId) {
+        
+        String key = "rate_limit:" + userId;
+        Long count = redisTemplate.opsForValue().increment(key);
+        
+        if (count == 1) {
+            redisTemplate.expire(key, 60, TimeUnit.SECONDS);
+        }
+        
+        return count <= 100; // 每分钟100次限制
+    }
+}
+```
+
+---
+
+## 面试题12：日志收集（ELK集成）
+
+### 面试问题
+如何使用Kafka收集海量日志？与ELK如何集成？
+
+### 解答要点
+1. **消息队列**：Kafka作为日志收集缓冲
+2. **Logstash**：从Kafka消费日志
+3. **ES存储**：Elasticsearch存储和检索
+4. **Grafana**：可视化展示
+
+### 代码实现
+
+```java
+/**
+ * 日志服务 - 消息收集
+ */
+@Service
+public class LogCollectionService {
+
+    @Autowired
+    private KafkaTemplate<String, Object> kafkaTemplate;
+
+    /**
+     * 收集应用日志
+     */
+    public void collectLog(LogMessage logMessage) {
+        
+        // 发送到Kafka
+        kafkaTemplate.send("application-logs", 
+                logMessage.getTraceId(), logMessage);
+    }
+
+    /**
+     * Logback配置示例
+     */
+    // <appender name="kafka" class="com.github.danielwegener.logback.kafka.KafkaAppender">
+    //     <topic>application-logs</topic>
+    //     <keySerializer class="org.apache.kafka.common.serialization.StringSerializer"/>
+    //     <valueSerializer class="org.apache.kafka.common.serialization.StringSerializer"/>
+    //     <bootstrapServers>localhost:9092</bootstrapServers>
+    // </appender>
+}
+```
+
+---
+
+## 面试题13：用户行为分析
+
+### 面试问题
+如何收集和分析用户行为数据？转化率如何计算？
+
+### 解答要点
+1. **埋点上报**：前端埋点
+2. **实时分析**：Kafka + Flink实时处理
+3. **转化漏斗**：转化率分析
+
+### 代码实现
+
+```java
+/**
+ * 用户行为分析服务
+ */
+@Service
+public class UserBehaviorService {
+
+    /**
+     * 处理用户行为日志
+     */
+    public boolean processUserBehavior(UserBehaviorLog behaviorLog) {
+        
+        String userId = behaviorLog.getUserId();
+        String eventType = behaviorLog.getEventType();
+        
+        // 存储行为记录
+        UserBehaviorRecord record = new UserBehaviorRecord(
+                behaviorLog.getMessageId(),
+                userId,
+                behaviorLog.getSessionId(),
+                eventType,
+                behaviorLog.getPageUrl(),
+                behaviorLog.getEventTime()
+        );
+        
+        behaviorStore.put(behaviorLog.getMessageId(), record);
+
+        // 更新事件计数器
+        eventCounter.computeIfAbsent(eventType, k -> new AtomicLong(0))
+                .incrementAndGet();
+
+        return true;
+    }
+
+    /**
+     * 计算转化率
+     */
+    public double calculateConversionRate(String userId) {
+        
+        long viewCount = userBehaviors.stream()
+                .filter(r -> UserBehaviorLog.EVENT_VIEW.equals(r.getEventType()))
+                .count();
+        
+        long purchaseCount = userBehaviors.stream()
+                .filter(r -> UserBehaviorLog.EVENT_PURCHASE.equals(r.getEventType()))
+                .count();
+
+        if (viewCount == 0) return 0.0;
+        
+        return (double) purchaseCount / viewCount * 100;
+    }
+}
+```
+
+---
+
+## 面试题14：搜索推荐同步
+
+### 面试问题
+商品变更后如何实时更新搜索索引？
+
+### 解答要点
+1. **消息驱动**：商品变更发送消息
+2. **实时索引**：Elasticsearch实时更新
+3. **增量同步**：只同步变更部分
+
+### 代码实现
+
+```java
+/**
+ * 搜索同步服务
+ */
+@Service
+public class SearchSyncService {
+
+    @Autowired
+    private ElasticsearchRestTemplate elasticsearchTemplate;
+
+    /**
+     * 同步商品到搜索索引
+     */
+    public void syncProductToSearch(ProductMessage productMessage) {
+        
+        String status = productMessage.getStatus();
+        
+        switch (status) {
+            case ProductMessage.STATUS_ONLINE:
+                indexProduct(productMessage);
+                break;
+            case ProductMessage.STATUS_OFFLINE:
+            case ProductMessage.STATUS_DELETED:
+                deleteProductFromIndex(productMessage.getProductId());
+                break;
+        }
+    }
+
+    /**
+     * 索引商品
+     */
+    private void indexProduct(ProductMessage productMessage) {
+        
+        ProductDocument doc = new ProductDocument();
+        doc.setId(productMessage.getProductId());
+        doc.setName(productMessage.getProductName());
+        doc.setPrice(productMessage.getPrice());
+        doc.setCategoryId(productMessage.getCategoryId());
+        
+        elasticsearchTemplate.save(doc);
+        
+        log.info("商品索引更新成功: productId={}", productMessage.getProductId());
+    }
+}
+```
+
+---
+
+## 面试题15：实时统计计算
+
+### 面试问题
+如何实现实时统计？订单量、销售额如何实时计算？
+
+### 解答要点
+1. **滑动窗口**：使用滑动窗口统计
+2. **预聚合**：提前聚合常用指标
+3. **秒级延迟**：保证实时性
+
+### 代码实现
+
+```java
+/**
+ * 实时统计服务
+ */
+@Service
+public class RealTimeStatisticsService {
+
+    private final Map<String, AtomicLong> orderCounters = new ConcurrentHashMap<>();
+    private final Map<String, AtomicReference<BigDecimal>> amountAccumulators = new ConcurrentHashMap<>();
+
+    /**
+     * 记录订单统计
+     */
+    public void recordOrder(String orderId, BigDecimal amount, String status) {
+        
+        // 按小时统计
+        String key = LocalDateTime.now().format(DateTimeFormatter.ofPattern("yyyy-MM-dd-HH"));
+        
+        // 更新订单数
+        orderCounters.computeIfAbsent(key, k -> new AtomicLong(0)).incrementAndGet();
+
+        // 更新销售额
+        amountAccumulators.computeIfAbsent(key, k -> new AtomicReference<>(BigDecimal.ZERO))
+                .getAndUpdate(v -> v.add(amount));
+    }
+
+    /**
+     * 获取实时QPS
+     */
+    public double calculateQPS() {
+        
+        long recentCount = getRecentOrderCount(1);
+        
+        return recentCount / 60.0;
+    }
+
+    /**
+     * 获取最近N分钟的订单量
+     */
+    public long getRecentOrderCount(int minutes) {
+        
+        LocalDateTime cutoffTime = LocalDateTime.now().minusMinutes(minutes);
+        
+        return recentOrders.stream()
+                .filter(r -> r.getCreateTime().isAfter(cutoffTime))
+                .count();
+    }
+}
+```
+
+---
+
+## 面试题16：分布式锁
+
+### 面试问题
+如何使用Kafka实现分布式锁？与Redis分布式锁对比如何？
+
+### 解答要点
+1. **去中心化**：Kafka实现分布式锁
+2. **过期机制**：锁自动过期
+3. **对比Redis**：优缺点分析
+
+### 代码实现
+
+```java
+/**
+ * 分布式锁服务
+ */
+@Service
+public class DistributedLockService {
+
+    private final Map<String, LockData> lockMap = new ConcurrentHashMap<>();
+
+    /**
+     * 尝试获取锁
+     */
+    public boolean tryLock(String lockKey, String owner, long expireMs) {
+        
+        LockData existing = lockMap.get(lockKey);
+        
+        // 检查锁是否存在且未过期
+        if (existing != null) {
+            if (existing.isExpired()) {
+                lockMap.remove(lockKey);
+            } else if (!existing.getOwner().equals(owner)) {
+                return false;
+            }
+        }
+
+        // 创建新锁
+        long expireTime = System.currentTimeMillis() + expireMs;
+        LockData newLock = new LockData(lockKey, owner, expireTime);
+        
+        return lockMap.putIfAbsent(lockKey, newLock) == null;
+    }
+
+    /**
+     * 释放锁
+     */
+    public boolean unlock(String lockKey, String owner) {
+        
+        LockData lockData = lockMap.get(lockKey);
+        
+        if (lockData == null) return false;
+        
+        if (!lockData.getOwner().equals(owner)) {
+            return false;
+        }
+        
+        lockMap.remove(lockKey);
+        
+        return true;
+    }
+
+    /**
+     * 使用锁执行操作
+     */
+    public void executeWithLock(String lockKey, String owner, long expireMs, Runnable runnable) {
+        
+        if (!tryLock(lockKey, owner, expireMs)) {
+            throw new RuntimeException("获取锁失败: " + lockKey);
+        }
+
+        try {
+            runnable.run();
+        } finally {
+            unlock(lockKey, owner);
+        }
+    }
+}
+```
+
+---
+
+## 面试题17：消息顺序控制
+
+### 面试问题
+如何保证消息的全局有序？分区内有序和全局有序的区别？
+
+### 解答要点
+1. **分区内有序**：相同Key进入相同分区
+2. **全局有序**：单分区或自定义排序
+3. **权衡**：性能与顺序的取舍
+
+### 代码实现
+
+```java
+/**
+ * 全局有序控制
+ */
+@Service
+public class GlobalOrderService {
+
+    /**
+     * 保证全局有序发送
+     * 只有一个分区，所有消息进入同一分区
+     */
+    public void sendInGlobalOrder(String topic, String key, Object message) {
+        
+        // 发送到单分区主题
+        kafkaTemplate.send(topic, "global", message);
+    }
+
+    /**
+     * 分区内有序发送
+     * 相同订单ID的消息进入同一分区，保证有序
+     */
+    public void sendInPartitionOrder(String topic, String orderId, Object message) {
+        
+        // 使用订单ID作为Key，保证同一订单消息进入同一分区
+        kafkaTemplate.send(topic, orderId, message);
+    }
+
+    /**
+     * 自定义分区策略
+     * 根据业务需求自定义分区
+     */
+    public int customPartition(String topic, Object key, byte[] keyBytes, 
+            Object value, byte[] valueBytes, Cluster cluster) {
+        
+        List<PartitionInfo> partitions = cluster.partitionsForTopic(topic);
+        int numPartitions = partitions.size();
+        
+        String keyStr = new String(keyBytes);
+        
+        // 按用户ID分区，同一用户的消息有序
+        if (keyStr.startsWith("user:")) {
+            String userId = keyStr.substring(5);
+            return Math.abs(userId.hashCode()) % numPartitions;
+        }
+        
+        return Utils.toPositive(Utils.murmur2(keyBytes)) % numPartitions;
+    }
+}
+```
+
+---
+
+## 面试题18：消息积压监控与告警
+
+### 面试问题
+如何监控消息积压？积压过多如何处理？
+
+### 解答要点
+1. **监控指标**：积压量、消费延迟
+2. **告警机制**：超过阈值告警
+3. **应急处理**：扩容、跳消息
+
+### 代码实现
+
+```java
+/**
+ * 消息监控服务
+ */
+@Service
+public class MessageMonitorService {
+
+    private final Map<String, TopicMetrics> topicMetrics = new ConcurrentHashMap<>();
+
+    /**
+     * 检查消息积压
+     */
+    public void checkMessageLag() {
+        
+        for (String topic : topicMetrics.keySet()) {
+            
+            TopicMetrics metrics = topicMetrics.get(topic);
+            
+            // 计算积压量
+            long lag = calculateLag(topic);
+            metrics.setConsumerLag(lag);
+            
+            // 告警检查
+            if (lag > 100000) {
+                log.warn("消息积压严重: topic={}, lag={}", topic, lag);
+                sendAlert(topic, lag);
+            }
+        }
+    }
+
+    /**
+     * 发送告警
+     */
+    private void sendAlert(String topic, long lag) {
+        
+        // 发送邮件、短信、钉钉等
+        log.error("发送告警: topic={}, lag={}", topic, lag);
+    }
+
+    /**
+     * 跳到最新位置（应急处理）
+     */
+    public void skipToLatest(Consumer<String, Object> consumer, String topic) {
+        
+        consumer.seekToEnd(consumer.assignment());
+        
+        log.info("已跳过积压消息，从最新位置开始消费: topic={}", topic);
+    }
+
+    /**
+     * 跳到指定时间点
+     */
+    public void skipToTimestamp(Consumer<String, Object> consumer, 
+            String topic, long timestamp) {
+        
+        Map<TopicPartition, Long> timestampsToSearch = new HashMap<>();
+        
+        for (TopicPartition partition : consumer.assignment()) {
+            timestampsToSearch.put(partition, timestamp);
+        }
+        
+        Map<TopicPartition, OffsetAndTimestamp> offsets = 
+                consumer.offsetsForTimes(timestampsToSearch);
+        
+        for (Map.Entry<TopicPartition, OffsetAndTimestamp> entry : offsets.entrySet()) {
+            if (entry.getValue() != null) {
+                consumer.seek(entry.getKey(), entry.getValue().offset());
+            }
+        }
+    }
+}
+```
+
+---
+
+## 面试题19：自定义分区策略
+
+### 面试问题
+如何根据业务需求实现自定义分区策略？
+
+### 解答要点
+1. **默认策略**：哈希分区
+2. **自定义策略**：按业务规则分区
+3. **负载均衡**：避免分区倾斜
+
+### 代码实现
+
+```java
+/**
+ * 自定义分区服务
+ */
+@Service
+public class CustomPartitionService implements Partitioner {
+
+    private final Map<String, Integer> regionPartitionMap = new ConcurrentHashMap<>();
+
+    /**
+     * 自定义分区策略
+     */
+    @Override
+    public int partition(String topic, Object key, byte[] keyBytes, 
+            Object value, byte[] valueBytes, Cluster cluster) {
+        
+        List<PartitionInfo> partitions = cluster.partitionsForTopic(topic);
+        int numPartitions = partitions.size();
+        
+        if (keyBytes == null) {
+            return Utils.toPositive(Utils.murmur2(valueBytes)) % numPartitions;
+        }
+        
+        String keyStr = new String(keyBytes);
+        
+        // 按用户ID分区
+        if (keyStr.startsWith("user:")) {
+            String userId = keyStr.substring(5);
+            return Math.abs(userId.hashCode()) % numPartitions;
+        }
+        
+        // 按地区分区
+        if (keyStr.startsWith("region:")) {
+            String region = keyStr.substring(7);
+            return regionPartitionMap.computeIfAbsent(region, 
+                    r -> Math.abs(r.hashCode()) % numPartitions);
+        }
+        
+        // 按订单ID分区（保证同一订单消息有序）
+        if (keyStr.startsWith("order:")) {
+            String orderId = keyStr.substring(6);
+            return Math.abs(orderId.hashCode()) % numPartitions;
+        }
+        
+        return Utils.toPositive(Utils.murmur2(keyBytes)) % numPartitions;
+    }
+}
+```
+
+---
+
+## 面试题20：消息重试机制
+
+### 面试问题
+消息消费失败后如何重试？如何实现指数退避？
+
+### 解答要点
+1. **重试队列**：失败消息进入重试队列
+2. **指数退避**：重试间隔递增
+3. **最大次数**：超过次数进入死信队列
+
+### 代码实现
+
+```java
+/**
+ * 消息重试服务
+ */
+@Service
+public class MessageRetryService {
+
+    private final DelayQueue<RetryTask> retryQueue = new DelayQueue<>();
+
+    /**
+     * 添加重试任务
+     */
+    public void addRetryTask(String topic, String key, Object message, String errorMsg) {
+        
+        String messageId = UUID.randomUUID().toString();
+        
+        // 计算重试间隔（指数退避）
+        long delay = calculateBackoff(0);
+        
+        RetryRecord record = new RetryRecord(
+                messageId, topic, key, message, 0, 
+                System.currentTimeMillis() + delay, errorMsg);
+        
+        retryQueue.offer(new RetryTask(record, delay));
+        
+        log.info("添加重试任务: messageId={}, delay={}ms", messageId, delay);
+    }
+
+    /**
+     * 计算退避时间
+     */
+    private long calculateBackoff(int retryCount) {
+        
+        // 基础延迟：1秒
+        long baseDelay = 1000;
+        
+        // 指数退避：2^retryCount
+        long delay = (long) (baseDelay * Math.pow(2, retryCount));
+        
+        // 添加随机抖动
+        delay += (long) (Math.random() * baseDelay);
+        
+        // 限制最大延迟：5分钟
+        return Math.min(delay, 5 * 60 * 1000);
+    }
+
+    /**
+     * 处理重试
+     */
+    private void processRetry(RetryRecord record) {
+        
+        kafkaTemplate.send(record.getTopic(), record.getKey(), record.getMessage())
+                .whenComplete((result, ex) -> {
+                    if (ex != null) {
+                        handleRetryFailure(record, ex);
+                    } else {
+                        handleRetrySuccess(record);
+                    }
+                });
+    }
+
+    /**
+     * 处理重试失败
+     */
+    private void handleRetryFailure(RetryRecord record, Throwable ex) {
+        
+        int newRetryCount = record.getRetryCount() + 1;
+        
+        if (newRetryCount >= 5) {
+            // 超过最大重试次数，发送到死信队列
+            sendToDeadLetterQueue(record);
+            return;
+        }
+        
+        // 计算下一次重试延迟
+        long delay = calculateBackoff(newRetryCount);
+        
+        record.setRetryCount(newRetryCount);
+        retryQueue.offer(new RetryTask(record, delay));
+        
+        log.warn("重试失败，计划下一次重试: retryCount={}, delay={}ms", 
+                newRetryCount, delay);
+    }
+}
+```
+
+---
+
 ## 总结
 
-以上20个Kafka场景面试题涵盖了：
+以上20个新面试题涵盖了商城高并发场景的核心问题：
 
 | 类别 | 面试题 |
 |------|--------|
-| 消息顺序性 | 1, 2, 4 |
-| 消息可靠性 | 3, 4, 7 |
-| 消费者模型 | 5, 6, 18 |
-| 性能优化 | 8, 9, 20 |
-| 高级特性 | 10, 11, 12, 13, 14 |
-| 集群管理 | 15, 16, 17 |
-| 框架集成 | 19 |
+| 分布式事务 | 1, 8 |
+| 库存管理 | 2, 9 |
+| 支付回调 | 3 |
+| 消息通知 | 4, 7, 11 |
+| 用户体系 | 5, 6, 13 |
+| 数据同步 | 10, 14 |
+| 实时统计 | 12, 15 |
+| 分布式锁 | 16 |
+| 消息顺序 | 17 |
+| 监控运维 | 18, 19, 20 |
