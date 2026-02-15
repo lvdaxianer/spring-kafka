@@ -5188,3 +5188,348 @@ class MessageRetryServiceTest {
 | 分布式锁 | 16 |
 | 消息顺序 | 17 |
 | 监控运维 | 18, 19, 20 |
+
+---
+
+# 生产环境Kafka延迟消息最优方案
+
+## 一、延迟消息场景分析
+
+在电商系统中，延迟消息是常见需求：
+
+| 场景 | 延迟时间 | 典型例子 |
+|------|----------|----------|
+| 订单超时取消 | 15-30分钟 | 订单未支付自动取消 |
+| 支付超时提醒 | 5-10分钟 | 支付提醒 |
+| 物流状态通知 | 1-2小时 | 发货提醒 |
+| 评价提醒 | 1-7天 | 收货后提醒评价 |
+| 优惠券过期 | 1-30天 | 优惠券到期提醒 |
+
+## 二、三种方案对比
+
+| 特性 | 方案1：时间轮算法 | 方案2：延时主题 | 方案3：Redis ZSET |
+|------|-------------------|-----------------|-------------------|
+| **精度** | 毫秒级 | 秒级（依赖扫描频率） | 毫秒级 |
+| **性能** | 极高 O(1) | 中 | 高 |
+| **复杂度** | 中 | 低 | 低 |
+| **可靠性** | 高（Redis持久化） | 高（Kafka持久化） | 高（Redis持久化） |
+| **分布式支持** | ✅ Redis分布式锁 | ✅ Kafka消费者组 | ✅ Redis集群 |
+| **消息持久化** | ✅ Redis | ✅ Kafka | ✅ Redis |
+| **实现难度** | 中等 | 简单 | 简单 |
+| **额外依赖** | Redis | 无 | Redis |
+
+## 三、生产环境最优方案推荐
+
+### 方案选择原则
+
+```
+延迟时间 < 1分钟     → 推荐：时间轮算法（最高性能）
+延迟时间 1-60分钟   → 推荐：延时主题（最简单可靠）
+延迟时间 > 1小时     → 推荐：Redis ZSET（高可靠、易管理）
+```
+
+### 推荐方案：分层混合架构
+
+```
+┌─────────────────────────────────────────────────────────────────┐
+│                    延迟消息分层架构                              │
+│                                                                 │
+│  ┌─────────────┐    ┌─────────────┐    ┌─────────────┐        │
+│  │  时间轮     │    │  延时主题   │    │  Redis ZSET │        │
+│  │  (毫秒级)   │    │  (分钟级)   │    │  (小时/天级) │        │
+│  │             │    │             │    │             │        │
+│  │  0-60秒    │    │  1-60分钟  │    │  1小时以上  │        │
+│  └──────┬──────┘    └──────┬──────┘    └──────┬──────┘        │
+│         │                   │                   │                │
+│         └───────────────────┼───────────────────┘                │
+│                             ▼                                    │
+│                    ┌─────────────┐                               │
+│                    │  目标Topic  │  → 最终消费者处理              │
+│                    └─────────────┘                               │
+└─────────────────────────────────────────────────────────────────┘
+```
+
+## 四、最优方案代码实现
+
+### 1. 时间轮算法（短延迟 0-60秒）
+
+**代码位置：** `service/TimeWheelDelayQueueService.java`
+
+```java
+/**
+ * 分布式时间轮延迟队列 - 适用于短延迟场景（毫秒级精度）
+ * 
+ * 优点：
+ * - O(1)时间复杂度，性能极高
+ * - 毫秒级精度
+ * - 支持分布式部署
+ * 
+ * 适用场景：
+ * - 订单超时取消（30秒内）
+ * - 实时消息推送
+ * - 短时延迟任务
+ */
+@Service
+public class TimeWheelDelayQueueService {
+    
+    private static final int WHEEL_SIZE = 60;  // 60个槽位，每秒移动一次
+    private static final String WHEEL_SLOT_KEY_PREFIX = "delay:wheel:slot:";
+    
+    /**
+     * 添加延迟任务
+     * 
+     * @param topic     目标Topic
+     * @param key       消息Key
+     * @param message   消息内容
+     * @param delayMs   延迟毫秒数（建议 < 60000ms）
+     */
+    public void addDelayTask(String topic, String key, Object message, long delayMs) {
+        String taskId = key + "-" + System.currentTimeMillis();
+        long executeTime = System.currentTimeMillis() + delayMs;
+        
+        // 计算槽位：当前时间 + 延迟时间 / 1000 % 60
+        int slot = (int) ((executeTime / 1000) % WHEEL_SIZE);
+        
+        // 存储到Redis ZSET
+        String slotKey = WHEEL_SLOT_KEY_PREFIX + slot;
+        redisTemplate.opsForZSet().add(slotKey, taskId, executeTime);
+        
+        log.info("时间轮添加任务: topic={}, delay={}ms, slot={}", topic, delayMs, slot);
+    }
+    
+    /**
+     * 每秒扫描到期任务
+     */
+    @Scheduled(fixedDelay = 1000)
+    public void scanAndProcessExpiredTasks() {
+        int currentSlot = (int) ((System.currentTimeMillis() / 1000) % WHEEL_SIZE);
+        String slotKey = WHEEL_SLOT_KEY_PREFIX + currentSlot;
+        
+        // 获取到期任务
+        Set<ZSetOperations.TypedTuple<String>> expiredTasks = 
+            redisTemplate.opsForZSet().rangeByScoreWithScores(slotKey, 0, System.currentTimeMillis());
+        
+        for (var task : expiredTasks) {
+            // 发送到目标Topic
+            processTask(task.getValue());
+        }
+    }
+}
+```
+
+### 2. 延时主题（中延迟 1-60分钟）
+
+**代码位置：** `service/ScheduledTopicDelayQueueService.java`
+
+```java
+/**
+ * 延时主题延迟队列 - 适用于中延迟场景（简单可靠）
+ * 
+ * 优点：
+ * - 无需额外依赖，利用Kafka自身能力
+ * - 消息持久化在Kafka，天然高可用
+ * - 消费者组实现负载均衡
+ * 
+ * 适用场景：
+ * - 订单超时取消（15-30分钟）
+ * - 支付超时提醒（5-10分钟）
+ * - 物流状态通知（1-2小时）
+ */
+@Service
+public class ScheduledTopicDelayQueueService {
+    
+    private static final String DELAY_TOPIC_PREFIX = "delay-";
+    
+    /**
+     * 发送延迟消息
+     * 
+     * @param topic    目标Topic
+     * @param key     消息Key
+     * @param message 消息内容
+     * @param delayMs 延迟毫秒数（建议 60000ms - 3600000ms）
+     */
+    public void sendToDelayTopic(String topic, String key, Object message, long delayMs) {
+        // 根据延迟时间选择不同的延时Topic
+        String delayTopic = calculateDelayTopic(delayMs);
+        
+        Map<String, Object> delayMessage = new HashMap<>();
+        delayMessage.put("targetTopic", topic);
+        delayMessage.put("executeTime", System.currentTimeMillis() + delayMs);
+        delayMessage.put("message", JsonUtils.toJson(message));
+        
+        kafkaTemplate.send(delayTopic, key, delayMessage);
+    }
+    
+    /**
+     * 根据延迟时间计算延时Topic
+     */
+    private String calculateDelayTopic(long delayMs) {
+        if (delayMs <= 60 * 1000) return "delay-1min";
+        if (delayMs <= 5 * 60 * 1000) return "delay-5min";
+        if (delayMs <= 30 * 60 * 1000) return "delay-30min";
+        if (delayMs <= 60 * 60 * 1000) return "delay-1hour";
+        return "delay-1day";
+    }
+    
+    /**
+     * 消费延时消息，转发到目标Topic
+     */
+    @KafkaListener(topics = "delay-1min,delay-5min,delay-30min,delay-1hour",
+                   groupId = "delay-queue-consumer-group")
+    public void consumeDelayMessage(Map<String, Object> message, Acknowledgment ack) {
+        long executeTime = (long) message.get("executeTime");
+        
+        // 检查是否到期
+        if (System.currentTimeMillis() >= executeTime) {
+            String targetTopic = (String) message.get("targetTopic");
+            String messageJson = (String) message.get("message");
+            
+            kafkaTemplate.send(targetTopic, messageJson);
+            ack.acknowledge();
+        }
+    }
+}
+```
+
+### 3. Redis ZSET（长延迟 > 1小时）
+
+**代码位置：** `service/ExternalDelayQueueService.java`
+
+```java
+/**
+ * Redis ZSET延迟队列 - 适用于长延迟场景（高可靠、易管理）
+ * 
+ * 优点：
+ * - 数据持久化，不丢失
+ * - 支持精确延迟
+ * - 易于监控和管理
+ * - 支持Redis集群
+ * 
+ * 适用场景：
+ * - 评价提醒（1-7天）
+ * - 优惠券过期提醒（1-30天）
+ * - 会员权益过期提醒
+ */
+@Service
+public class ExternalDelayQueueService {
+    
+    private static final String DELAY_QUEUE_KEY = "delay:queue:";
+    
+    /**
+     * 添加延迟消息
+     * 
+     * @param topic    目标Topic
+     * @param key      消息Key
+     * @param message  消息内容
+     * @param delayMs  延迟毫秒数（建议 > 3600000ms）
+     */
+    public void addDelayMessage(String topic, String key, Object message, long delayMs) {
+        long executeTime = System.currentTimeMillis() + delayMs;
+        String queueKey = DELAY_QUEUE_KEY + topic;
+        
+        Map<String, Object> msg = new HashMap<>();
+        msg.put("key", key);
+        msg.put("message", JsonUtils.toJson(message));
+        msg.put("executeTime", executeTime);
+        
+        // score为执行时间戳
+        redisTemplate.opsForZSet().add(queueKey, JsonUtils.toJson(msg), executeTime);
+        
+        log.info("Redis延迟消息已添加: topic={}, delay={}ms, executeTime={}", 
+                 topic, delayMs, executeTime);
+    }
+    
+    /**
+     * 定时扫描到期消息
+     */
+    @Scheduled(fixedDelay = 5000)
+    public void scanAndDispatchExpiredMessages() {
+        Set<String> topics = getAllDelayTopics();
+        
+        for (String topic : topics) {
+            String queueKey = DELAY_QUEUE_KEY + topic;
+            
+            // 获取到期消息（score <= 当前时间）
+            Set<String> expiredMessages = redisTemplate.opsForZSet()
+                    .rangeByScore(queueKey, 0, System.currentTimeMillis(), 0, 100);
+            
+            for (String msgJson : expiredMessages) {
+                Map<String, Object> msg = JsonUtils.fromJson(msgJson, Map.class);
+                String messageJson = (String) msg.get("message");
+                
+                kafkaTemplate.send(topic, (String) msg.get("key"), messageJson);
+                
+                // 移除已处理消息
+                redisTemplate.opsForZSet().remove(queueKey, msgJson);
+            }
+        }
+    }
+}
+```
+
+## 五、实际使用示例
+
+```java
+@Service
+public class OrderDelayService {
+    
+    @Autowired
+    private TimeWheelDelayQueueService timeWheelService;
+    
+    @Autowired
+    private ScheduledTopicDelayQueueService scheduledTopicService;
+    
+    @Autowired
+    private ExternalDelayQueueService externalDelayService;
+    
+    /**
+     * 订单超时自动取消 - 使用时间轮（30秒）
+     */
+    public void scheduleOrderCancelShort(String orderId) {
+        OrderMessage cancelMsg = new OrderMessage();
+        cancelMsg.setOrderId(orderId);
+        cancelMsg.setStatus(OrderStatus.CANCELLED);
+        
+        // 30秒后执行
+        timeWheelService.addDelayTask("order-topic", orderId, cancelMsg, 30 * 1000);
+    }
+    
+    /**
+     * 订单超时自动取消 - 使用延时主题（30分钟）
+     */
+    public void scheduleOrderCancelMedium(String orderId) {
+        OrderMessage cancelMsg = new OrderMessage();
+        cancelMsg.setOrderId(orderId);
+        cancelMsg.setStatus(OrderStatus.CANCELLED);
+        
+        // 30分钟后执行
+        scheduledTopicService.sendToDelayTopic("order-topic", orderId, cancelMsg, 30 * 60 * 1000);
+    }
+    
+    /**
+     * 评价提醒 - 使用Redis（7天后）
+     */
+    public void scheduleReviewReminder(String orderId) {
+        OrderMessage reminderMsg = new OrderMessage();
+        reminderMsg.setOrderId(orderId);
+        reminderMsg.setStatus(OrderStatus.COMPLETED);
+        
+        // 7天后执行
+        externalDelayService.addDelayMessage("review-topic", orderId, reminderMsg, 7L * 24 * 60 * 60 * 1000);
+    }
+}
+```
+
+## 六、方案总结
+
+| 延迟范围 | 推荐方案 | 理由 |
+|----------|----------|------|
+| 0-60秒 | 时间轮算法 | 毫秒级精度，O(1)性能 |
+| 1-60分钟 | 延时主题 | 无额外依赖，Kafka天然高可用 |
+| 1小时以上 | Redis ZSET | 高可靠，易监控和扩展 |
+
+**生产环境建议：**
+1. 短延迟（< 1分钟）使用**时间轮算法**，性能最优
+2. 中延迟（1分钟-1小时）使用**延时主题**，简单可靠
+3. 长延迟（> 1小时）使用**Redis ZSET**，易于管理
+4. 复杂场景可以使用**分层混合架构**，根据延迟时间自动选择方案
