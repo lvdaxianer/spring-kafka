@@ -14,6 +14,11 @@ yarn-error.log*
 pnpm-debug.log*
 node_modules
 dist
+.opencode
+.claude
+.settings
+.settings/org.eclipse.wst.common.project.facet.core.prefs
+.classpath
 .next
 .out
 .serverless
