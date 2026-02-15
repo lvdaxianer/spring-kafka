@@ -5556,15 +5556,74 @@ public class ScheduledTopicDelayQueueService {
 
 **代码位置：** `service/ExternalDelayQueueService.java`
 
+> **核心原理：延迟消息存放到Redis ZSET，score=执行时间戳，定时扫描到期消息转发到Kafka**
+
+#### Redis ZSET 存放示例
+
+```
+添加延迟消息（7天后评价提醒）：
+┌─────────────────────────────────────────────────────────────────┐
+│  Redis ZSET key: delay:queue:review-topic                     │
+│                                                                 │
+│  score (执行时间戳)        member (消息内容)                    │
+│  ─────────────────────────────────────────────────────────     │
+│  1750000000000  ──▶  {messageId, key, message, executeTime}   │
+│  1750000100000  ──▶  {messageId, key, message, executeTime}   │
+│  1751000000000  ──▶  {messageId, key, message, executeTime}   │
+│                                                                 │
+│  ZRANGEBYSCORE delay:queue:review-topic 0 1750000000000       │
+│  → 获取所有到期消息（score <= 当前时间戳）                       │
+└─────────────────────────────────────────────────────────────────┘
+
+实际数据示例：
+┌─────────────────────────────────────────────────────────────────┐
+│  Redis数据：                                                    │
+│                                                                 │
+│  Key: delay:queue:review-topic                                 │
+│                                                                 │
+│  score=1750000000000  →  "review-ORDER-001|ORDER-001|{...}|1750000000000" │
+│  score=1750000100000  →  "review-ORDER-002|ORDER-002|{...}|1750000100000" │
+│  score=1751000000000  →  "review-ORDER-003|ORDER-003|{...}|1751000000000" │
+│                                                                 │
+│  消息格式：messageId|key|messageJson|executeTime                │
+└─────────────────────────────────────────────────────────────────┘
+```
+
+#### 定时扫描机制
+
+```
+扫描频率：每秒执行一次 (@Scheduled(fixedDelay = 1000))
+
+扫描流程：
+┌─────────────────────────────────────────────────────────────────┐
+│  1. 获取分布式锁（防止多实例重复处理）                          │
+│     SET delay:lock:review-topic "instance-1" EX 2 NX           │
+│                                                                 │
+│  2. 查询到期消息                                               │
+│     ZRANGEBYSCORE delay:queue:review-topic 0 1750000000000     │
+│                                                                 │
+│  3. 遍历处理                                                   │
+│     for each message in expiredMessages:                        │
+│       - 发送Kafka: send(topic, key, message)                   │
+│       - 移除ZSET: ZREM delay:queue:review-topic message        │
+│                                                                 │
+│  4. 释放锁                                                     │
+│     DEL delay:lock:review-topic                                 │
+└─────────────────────────────────────────────────────────────────┘
+```
+
+#### 使用示例
+
 ```java
 /**
  * Redis ZSET延迟队列 - 适用于长延迟场景（高可靠、易管理）
  * 
  * 优点：
- * - 数据持久化，不丢失
- * - 支持精确延迟
- * - 易于监控和管理
+ * - 数据持久化，不丢失（Redis持久化）
+ * - 支持精确延迟（毫秒级）
+ * - 易于监控和管理（Redis可查看ZSET内容）
  * - 支持Redis集群
+ * - 不占用消费者线程
  * 
  * 适用场景：
  * - 评价提醒（1-7天）
@@ -5574,58 +5633,142 @@ public class ScheduledTopicDelayQueueService {
 @Service
 public class ExternalDelayQueueService {
     
-    private static final String DELAY_QUEUE_KEY = "delay:queue:";
+    private static final String DELAY_QUEUE_KEY_PREFIX = "delay:queue:";
+    private static final String PROCESSING_KEY_PREFIX = "delay:processing:";
+    private static final String LOCK_KEY_PREFIX = "delay:lock:";
     
     /**
-     * 添加延迟消息
+     * 添加延迟消息到Redis ZSET
      * 
      * @param topic    目标Topic
      * @param key      消息Key
      * @param message  消息内容
-     * @param delayMs  延迟毫秒数（建议 > 3600000ms）
+     * @param delayMs  延迟毫秒数（建议 > 3600000ms，即1小时以上）
      */
     public void addDelayMessage(String topic, String key, Object message, long delayMs) {
+        // 生成唯一消息ID
+        String messageId = key + "-" + System.currentTimeMillis();
+        
+        // 计算执行时间戳（当前时间 + 延迟时间）
         long executeTime = System.currentTimeMillis() + delayMs;
-        String queueKey = DELAY_QUEUE_KEY + topic;
         
-        Map<String, Object> msg = new HashMap<>();
-        msg.put("key", key);
-        msg.put("message", JsonUtils.toJson(message));
-        msg.put("executeTime", executeTime);
+        // 构建消息内容
+        String messageValue = buildMessageValue(messageId, key, message, executeTime);
         
-        // score为执行时间戳
-        redisTemplate.opsForZSet().add(queueKey, JsonUtils.toJson(msg), executeTime);
+        // 存放到Redis ZSET，score=执行时间戳
+        String queueKey = DELAY_QUEUE_KEY_PREFIX + topic;
+        redisTemplate.opsForZSet().add(queueKey, messageValue, executeTime);
         
-        log.info("Redis延迟消息已添加: topic={}, delay={}ms, executeTime={}", 
-                 topic, delayMs, executeTime);
+        log.info("Redis延迟消息已添加: topic={}, key={}, delay={}ms, executeTime={}", 
+                 topic, key, delayMs, executeTime);
     }
     
     /**
-     * 定时扫描到期消息
+     * 定时扫描到期消息 - 每秒执行
      */
-    @Scheduled(fixedDelay = 5000)
-    public void scanAndDispatchExpiredMessages() {
-        Set<String> topics = getAllDelayTopics();
+    @Scheduled(fixedDelay = 1000)
+    public void scanAndProcessDelayMessages() {
+        // 遍历所有Topic
+        for (String topic : Arrays.asList("order-topic", "payment-topic", "review-topic")) {
+            processTopicMessages(topic);
+        }
+    }
+    
+    /**
+     * 处理特定Topic的到期消息
+     */
+    private void processTopicMessages(String topic) {
+        String queueKey = DELAY_QUEUE_KEY_PREFIX + topic;
+        String lockKey = LOCK_KEY_PREFIX + topic;
+        long now = System.currentTimeMillis();
         
-        for (String topic : topics) {
-            String queueKey = DELAY_QUEUE_KEY + topic;
+        // 1. 获取分布式锁（2秒自动过期）
+        Boolean lockAcquired = redisTemplate.opsForValue()
+                .setIfAbsent(lockKey, INSTANCE_ID, 2, TimeUnit.SECONDS);
+        
+        if (!Boolean.TRUE.equals(lockAcquired)) {
+            return;  // 其他实例正在处理
+        }
+        
+        try {
+            // 2. 查询到期消息（score从0到当前时间）
+            Set<ZSetOperations.TypedTuple<String>> expiredMessages = 
+                redisTemplate.opsForZSet().rangeByScoreWithScores(queueKey, 0, now, 0, 100);
             
-            // 获取到期消息（score <= 当前时间）
-            Set<String> expiredMessages = redisTemplate.opsForZSet()
-                    .rangeByScore(queueKey, 0, System.currentTimeMillis(), 0, 100);
-            
-            for (String msgJson : expiredMessages) {
-                Map<String, Object> msg = JsonUtils.fromJson(msgJson, Map.class);
-                String messageJson = (String) msg.get("message");
-                
-                kafkaTemplate.send(topic, (String) msg.get("key"), messageJson);
-                
-                // 移除已处理消息
-                redisTemplate.opsForZSet().remove(queueKey, msgJson);
+            if (expiredMessages == null || expiredMessages.isEmpty()) {
+                return;
             }
+            
+            // 3. 遍历处理每条消息
+            for (ZSetOperations.TypedTuple<String> tuple : expiredMessages) {
+                processMessage(topic, queueKey, tuple.getValue());
+            }
+        } finally {
+            redisTemplate.delete(lockKey);
+        }
+    }
+    
+    /**
+     * 处理单条消息
+     */
+    private void processMessage(String topic, String queueKey, String value) {
+        // 解析消息
+        String[] parts = value.split("\\|", 4);
+        String messageId = parts[0];
+        String key = parts[1];
+        String messageJson = parts[2];
+        
+        // 4. 获取消息处理锁（防止重复处理）
+        String processingKey = PROCESSING_KEY_PREFIX + topic + ":" + messageId;
+        Boolean acquired = redisTemplate.opsForValue()
+                .setIfAbsent(processingKey, INSTANCE_ID, 5, TimeUnit.MINUTES);
+        
+        if (!Boolean.TRUE.equals(acquired)) {
+            return;  // 消息正在被其他实例处理
+        }
+        
+        try {
+            // 5. 发送Kafka
+            kafkaTemplate.send(topic, key, messageJson).get();
+            
+            // 6. 从ZSET中移除
+            redisTemplate.opsForZSet().remove(queueKey, value);
+            
+            log.info("Redis延迟消息已处理: topic={}, key={}, messageId={}", topic, key, messageId);
+        } catch (Exception e) {
+            // 发送失败，保留消息稍后重试
+            redisTemplate.delete(processingKey);
         }
     }
 }
+```
+
+#### Redis中的实际数据
+
+```
+# 添加3条延迟消息（评价提醒）
+
+# 消息1: 1小时后提醒
+> ZADD delay:queue:review-topic 1750010000000 "review-001|ORDER-001|{...}|1750010000000"
+
+# 消息2: 7天后提醒  
+> ZADD delay:queue:review-topic 1750800000000 "review-002|ORDER-002|{...}|1750800000000"
+
+# 消息3: 30天后提醒
+> ZADD delay:queue:review-topic 1753500000000 "review-003|ORDER-003|{...}|1753500000000"
+
+# 查看所有消息（按执行时间排序）
+> ZRANGE delay:queue:review-topic 0 -1 WITHSCORES
+1) "review-001|ORDER-001|{...}|1750010000000"
+2) "1750010000000"
+3) "review-002|ORDER-002|{...}|1750800000000"
+4) "1750800000000"
+5) "review-003|ORDER-003|{...}|1753500000000"
+6) "1753500000000"
+
+# 查询已到期的消息（当前时间戳=1750010000001）
+> ZRANGEBYSCORE delay:queue:review-topic 0 1750010000001
+1) "review-001|ORDER-001|{...}|1750010000000"
 ```
 
 ## 五、实际使用示例
