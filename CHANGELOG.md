@@ -8,6 +8,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Changed
+- 完善Redis ZSET延迟消息方案详解 (6f1b1a9)
+
+- 完善消息重复消费面试题解答 (403e7db)
+
+### Changed
+- 完善延时主题实现原理说明 (2a47abd)
+
+- 添加消息重试服务代码注释 (ce8e87b)
+
+### Changed
 - 生产环境Kafka延迟消息最优方案 (82621d6)
 
 - 新增Kafka架构师面试知识点文档 (54bf7b0)
