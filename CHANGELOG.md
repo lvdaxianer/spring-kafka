@@ -8,6 +8,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Changed
+- 生产环境Kafka延迟消息最优方案 (82621d6)
+
+- 新增Kafka架构师面试知识点文档 (54bf7b0)
+
+### Changed
 - 更新CHANGELOG (083c16d)
 
 - 更新CHANGELOG (8113037)

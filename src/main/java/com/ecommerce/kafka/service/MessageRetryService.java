@@ -192,9 +192,11 @@ public class MessageRetryService {
         executor.submit(() -> {
             while (!Thread.currentThread().isInterrupted()) {
                 try {
+                    // 只要队列非空，则取出任务进行处理，在线程没有打断的情况下 相当于一个死循环
                     RetryTask task = retryQueue.poll(1, TimeUnit.SECONDS);
                     
                     if (task != null) {
+                        // 处理重试逻辑
                         processRetry(task.getRecord());
                     }
                 } catch (InterruptedException e) {
