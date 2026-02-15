@@ -783,6 +783,72 @@ public class KafkaConsumerConfig {
 2. **解决方案**：消费端幂等性设计（见面试题2）
 3. **最佳实践**：业务ID + 版本号双重去重
 
+### 版本号深度解析
+
+**问题：版本号是什么？谁来维护？**
+
+版本号是**生产者**在发送消息时维护的，用于保证**同一订单的消息顺序**。
+
+```
+订单状态变更流程：
+┌─────────────────────────────────────────────────────────────────┐
+│  订单状态流转 + 版本号变化                                        │
+│                                                                 │
+│  订单创建 ──v1──▶ 待支付 ──v2──▶ 已支付 ──v3──▶ 已发货 ──v4   │
+│                                                                 │
+│  每条消息都携带版本号：                                          │
+│  - 消息1: orderId=ORDER-001, version=1, status=创建            │
+│  - 消息2: orderId=ORDER-001, version=2, status=待支付           │
+│  - 消息3: orderId=ORDER-001, version=3, status=已支付           │
+│  - 消息4: orderId=ORDER-001, version=4, status=已发货           │
+└─────────────────────────────────────────────────────────────────┘
+```
+
+**为什么需要版本号？**
+
+| 场景 | 说明 |
+|------|------|
+| **消息ID去重** | 防止同一条消息重复消费（messageId唯一） |
+| **版本号校验** | 防止同一订单的消息乱序（版本号必须递增） |
+
+**版本号的作用：**
+
+```
+场景：消费者收到了version=3的消息，但本地记录只有version=1
+
+可能原因：
+1. version=2的消息在传输过程中丢失了
+2. version=2的消息还在处理中，暂时未到达
+
+处理方式：
+- 拒绝处理version=3的消息（跳过）
+- 等待version=2的消息到来后再处理
+- 防止业务数据不一致
+```
+
+**版本号由谁维护？**
+
+```
+生产者端维护：
+┌─────────────────────────────────────────────────────────────────┐
+│  OrderMessage message = new OrderMessage();                      │
+│  message.setOrderId("ORDER-001");                               │
+│  message.setVersion(1);  // 生产者维护版本号                     │
+│  message.setStatus(OrderStatus.CREATED);                        │
+│                                                                 │
+│  // 状态变更时，版本号递增                                       │
+│  message.setStatus(OrderStatus.PENDING);                        │
+│  message.setVersion(2);  // 每次状态变更，version+1             │
+└─────────────────────────────────────────────────────────────────┘
+
+消息ID格式：{orderId}_{version}_{timestamp}
+示例：ORDER-001_2_1700000000000
+
+这样消费者可以：
+1. 通过messageId判断是否重复（同一条消息）
+2. 通过version判断消息顺序（同一订单的消息）
+```
+
 ### 代码实现
 
 ```java
@@ -803,22 +869,40 @@ public class DuplicateMessageHandler {
     public void handleMessage(ConsumerRecord<String, OrderMessage> record, 
             Acknowledgment ack) {
         OrderMessage message = record.value();
+        
+        // ============ 第一层：消息ID去重 ============
+        // messageId格式: {orderId}_{version}_{timestamp}
+        // 作用：防止同一条消息重复消费
         String messageId = message.getMessageId();
         
+        if (idempotentManager.isProcessed(messageId)) {
+            log.info("消息已处理过（messageId去重）: {}", messageId);
+            ack.acknowledge();
+            return;
+        }
+        
+        // ============ 第二层：版本号校验 ============
+        // version: 订单状态版本号
+        // 作用：防止同一订单的消息乱序
+        String orderId = message.getOrderId();
+        Integer version = message.getVersion();
+        
+        // 检查版本号是否有效（必须递增）
+        if (!idempotentManager.isVersionValid(orderId, version)) {
+            log.warn("消息版本号无效，跳过: orderId={}, version={}", orderId, version);
+            ack.acknowledge();  // 跳过无效版本的消息
+            return;
+        }
+        
+        // ============ 第三层：业务处理 ============
         try {
-            // 幂等性检查
-            if (idempotentManager.isProcessed(messageId)) {
-                log.info("消息已处理过，直接提交offset: {}", messageId);
-                ack.acknowledge();
-                return;
-            }
-            
-            // 业务处理
             processMessage(message);
             
-            // 记录处理结果
-            idempotentManager.recordProcessing(messageId, 
-                    message.getOrderId(), message.getVersion());
+            // 更新版本号
+            idempotentManager.updateVersion(orderId, version);
+            
+            // 记录处理结果（用于消息ID去重）
+            idempotentManager.recordProcessing(messageId, orderId, version);
             
             // 手动提交offset
             ack.acknowledge();
@@ -834,6 +918,14 @@ public class DuplicateMessageHandler {
     }
 }
 ```
+
+**双重去重总结：**
+
+| 防护层 | 检查内容 | 作用 | 维护者 |
+|--------|----------|------|--------|
+| 第一层 | messageId（消息ID） | 防止同一条消息重复消费 | 生产者生成 |
+| 第二层 | version（版本号） | 防止同一订单消息乱序 | 生产者维护 |
+| 第三层 | 业务逻辑 | 最终数据一致性保证 | 业务代码 |
 
 ---
 
