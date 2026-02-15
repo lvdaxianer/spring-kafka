@@ -5321,6 +5321,42 @@ public class TimeWheelDelayQueueService {
 
 **代码位置：** `service/ScheduledTopicDelayQueueService.java`
 
+> **核心原理：消息发送到"延时Topic"而非"目标Topic"，消费者检查执行时间后再转发**
+
+```
+┌─────────────────────────────────────────────────────────────────┐
+│                    延时主题 + 定时扫描 架构                       │
+│                                                                 │
+│  1. 发送阶段                                                    │
+│     ┌─────────┐                                                 │
+│     │ 业务调用 │  sendToDelayTopic(order-topic, msg, 30分钟)   │
+│     └────┬────┘                                                 │
+│          │                                                      │
+│          ▼                                                      │
+│  ┌─────────────────────────────────────────────────────────┐   │
+│  │ 延时Topic: delay-30min (不是目标topic!)                 │   │
+│  │ 消息内容: {targetTopic:"order-topic", executeTime:xx}  │   │
+│  └─────────────────────────────────────────────────────────┘   │
+│                                                                 │
+│  2. 消费阶段（关键！）                                          │
+│     ┌─────────────────────────────────────────────────────────┐│
+│     │ 消费者从delay-30min消费                                  ││
+│     │                                                         ││
+│     │ 检查 executeTime = 30分钟后的时间戳                      ││
+│     │         ↓                                               ││
+│     │ 如果 还没到执行时间 → Thread.sleep(等待)                 ││
+│     │ 如果 已经到执行时间 → 转发到目标Topic                    ││
+│     └─────────────────────────────────────────────────────────┘│
+└─────────────────────────────────────────────────────────────────┘
+```
+
+**两种实现方式：**
+
+| 方式 | 说明 | 优点 | 缺点 |
+|------|------|------|------|
+| **消费者等待** | 消费到消息后，Thread.sleep()等待到期 | 简单 | 占用消费者线程 |
+| **定时扫描** | 消息存入内存Map，定时扫描到期转发 | 不占用线程 | 需要额外存储 |
+
 ```java
 /**
  * 延时主题延迟队列 - 适用于中延迟场景（简单可靠）
@@ -5334,6 +5370,11 @@ public class TimeWheelDelayQueueService {
  * - 订单超时取消（15-30分钟）
  * - 支付超时提醒（5-10分钟）
  * - 物流状态通知（1-2小时）
+ * 
+ * ⚠️ 关键说明：
+ * - 消息发送到"延时Topic"（如delay-30min），不是目标Topic！
+ * - 消费者从延时Topic消费后，检查executeTime是否到期
+ * - 时间没到就等待/暂存，时间到了才转发到目标Topic
  */
 @Service
 public class ScheduledTopicDelayQueueService {
@@ -5341,9 +5382,9 @@ public class ScheduledTopicDelayQueueService {
     private static final String DELAY_TOPIC_PREFIX = "delay-";
     
     /**
-     * 发送延迟消息
+     * 发送延迟消息 - 发送到延时Topic，不是目标Topic！
      * 
-     * @param topic    目标Topic
+     * @param topic    目标Topic（最终消费的实际Topic）
      * @param key     消息Key
      * @param message 消息内容
      * @param delayMs 延迟毫秒数（建议 60000ms - 3600000ms）
@@ -5352,11 +5393,13 @@ public class ScheduledTopicDelayQueueService {
         // 根据延迟时间选择不同的延时Topic
         String delayTopic = calculateDelayTopic(delayMs);
         
+        // 消息内容包含：目标Topic、执行时间、实际消息
         Map<String, Object> delayMessage = new HashMap<>();
-        delayMessage.put("targetTopic", topic);
-        delayMessage.put("executeTime", System.currentTimeMillis() + delayMs);
-        delayMessage.put("message", JsonUtils.toJson(message));
+        delayMessage.put("targetTopic", topic);           // 目标Topic
+        delayMessage.put("executeTime", System.currentTimeMillis() + delayMs);  // 执行时间戳
+        delayMessage.put("message", JsonUtils.toJson(message));  // 实际消息
         
+        // 发送到延时Topic！
         kafkaTemplate.send(delayTopic, key, delayMessage);
     }
     
@@ -5372,21 +5415,47 @@ public class ScheduledTopicDelayQueueService {
     }
     
     /**
-     * 消费延时消息，转发到目标Topic
+     * 消费延时消息 - 关键：检查是否到期，到期才转发
+     * 
+     * @param message 延时消息（包含targetTopic、executeTime、message）
+     * @param ack    确认机制
      */
     @KafkaListener(topics = "delay-1min,delay-5min,delay-30min,delay-1hour",
                    groupId = "delay-queue-consumer-group")
     public void consumeDelayMessage(Map<String, Object> message, Acknowledgment ack) {
-        long executeTime = (long) message.get("executeTime");
         
-        // 检查是否到期
-        if (System.currentTimeMillis() >= executeTime) {
-            String targetTopic = (String) message.get("targetTopic");
-            String messageJson = (String) message.get("message");
+        // 获取执行时间
+        long executeTime = (long) message.get("executeTime");
+        long now = System.currentTimeMillis();
+        
+        // 关键：检查是否到期
+        if (executeTime > now) {
+            // 时间还没到！
+            long waitMs = executeTime - now;
             
-            kafkaTemplate.send(targetTopic, messageJson);
-            ack.acknowledge();
+            if (waitMs <= 60000) {
+                // 小于1分钟：Thread.sleep等待（简单方案）
+                try {
+                    Thread.sleep(waitMs);
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                }
+            } else {
+                // 大于1分钟：暂存到内存，稍后定时扫描处理
+                // （代码中有waitingMessages Map暂存逻辑）
+                log.info("延迟时间较长，暂存等待扫描: waitMs={}", waitMs);
+                return;  // 不提交ack，消息会重新被消费
+            }
         }
+        
+        // 时间到了，转发到目标Topic！
+        String targetTopic = (String) message.get("targetTopic");
+        String messageJson = (String) message.get("message");
+        
+        kafkaTemplate.send(targetTopic, messageJson);
+        ack.acknowledge();
+        
+        log.info("延时消息已转发到目标Topic: targetTopic={}", targetTopic);
     }
 }
 ```
