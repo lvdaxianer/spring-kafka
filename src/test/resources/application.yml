@@ -4,6 +4,8 @@ server:
 spring:
   application:
     name: ecommerce-kafka-test
+  main:
+    allow-bean-definition-overriding: true
 
   kafka:
     bootstrap-servers: ${spring.embedded.kafka.brokers:localhost:9092}
@@ -38,6 +40,13 @@ app:
       order-status: ecommerce-order-status-test
       dead-letter: ecommerce-order-dlq-test
       idempotent: ecommerce-order-idempotent-test
+      payment: ecommerce-payment-test
+      inventory: ecommerce-inventory-test
+      coupon: ecommerce-coupon-test
+      points: ecommerce-points-test
+      shipping: ecommerce-shipping-test
+      notification: ecommerce-notification-test
+      compensation: ecommerce-compensation-test
       replicas: 1
       min-insync-replicas: "1"
     consumer:

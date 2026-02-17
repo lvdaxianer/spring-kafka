@@ -8,6 +8,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Changed
+- 添加Kafka消息流转全流程图详解 (11aaa08)
+
+- 更新CHANGELOG (6f7b580)
+
+### Changed
 - 完善Redis ZSET延迟消息方案详解 (6f1b1a9)
 
 - 完善消息重复消费面试题解答 (403e7db)
