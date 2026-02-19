@@ -217,9 +217,7 @@ public class OrderMessageConsumer {
      * @return 重试次数，默认为0
      */
     private int getRetryCount(String messageId) {
-        // 简单实现：使用幂等性管理器的版本号作为重试计数
-        // 实际生产中应该使用单独的计数器
-        return 0;
+        return idempotentManager.getRetryCount(messageId);
     }
 
     /**
@@ -228,8 +226,7 @@ public class OrderMessageConsumer {
      * @param messageId 消息ID
      */
     private void incrementRetryCount(String messageId) {
-        // 简单实现：可以扩展为使用Redis计数器
-        log.debug("增加重试计数: messageId={}", messageId);
+        idempotentManager.incrementRetryCount(messageId);
     }
 
     /**

@@ -53,6 +53,11 @@ public class IdempotentRecord implements Serializable {
     private LocalDateTime expireTime;
 
     /**
+     * 重试次数
+     */
+    private Integer retryCount;
+
+    /**
      * 处理状态枚举
      */
     public enum ProcessStatus {
@@ -89,6 +94,7 @@ public class IdempotentRecord implements Serializable {
         record.setVersion(version);
         record.setProcessStatus(ProcessStatus.SUCCESS);
         record.setProcessTime(LocalDateTime.now());
+        record.setRetryCount(0);
         return record;
     }
 
@@ -140,6 +146,14 @@ public class IdempotentRecord implements Serializable {
         this.expireTime = expireTime;
     }
 
+    public Integer getRetryCount() {
+        return retryCount;
+    }
+
+    public void setRetryCount(Integer retryCount) {
+        this.retryCount = retryCount;
+    }
+
     @Override
     public boolean equals(Object o) {
         if (this == o) {
@@ -159,6 +173,6 @@ public class IdempotentRecord implements Serializable {
 
     @Override
     public String toString() {
-        return "IdempotentRecord{" + "messageId='" + messageId + '\'' + ", orderId='" + orderId + '\'' + ", version=" + version + ", processStatus=" + processStatus + ", processTime=" + processTime + ", expireTime=" + expireTime + '}';
+        return "IdempotentRecord{" + "messageId='" + messageId + '\'' + ", orderId='" + orderId + '\'' + ", version=" + version + ", processStatus=" + processStatus + ", processTime=" + processTime + ", expireTime=" + expireTime + ", retryCount=" + retryCount + '}';
     }
 }

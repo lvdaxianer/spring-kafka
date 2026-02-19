@@ -226,4 +226,49 @@ public class IdempotentManager {
         
         log.debug("移除订单记录: orderId={}", orderId);
     }
+
+    /**
+     * 获取消息重试次数
+     *
+     * @param messageId 消息ID，不能为空
+     * @return 重试次数，如果消息不存在则返回0
+     */
+    public int getRetryCount(String messageId) {
+        if (StringUtils.isBlank(messageId)) {
+            return 0;
+        }
+        
+        IdempotentRecord record = idempotentRecords.get(messageId);
+        if (record != null && record.getRetryCount() != null) {
+            return record.getRetryCount();
+        }
+        return 0;
+    }
+
+    /**
+     * 增加消息重试次数
+     *
+     * @param messageId 消息ID，不能为空
+     * @return 增加后的重试次数
+     */
+    public int incrementRetryCount(String messageId) {
+        if (StringUtils.isBlank(messageId)) {
+            return 0;
+        }
+        
+        IdempotentRecord record = idempotentRecords.get(messageId);
+        if (record == null) {
+            record = new IdempotentRecord();
+            record.setMessageId(messageId);
+            record.setRetryCount(1);
+            idempotentRecords.put(messageId, record);
+            log.debug("创建重试记录并增加重试次数: messageId={}, retryCount=1", messageId);
+            return 1;
+        }
+        
+        int newRetryCount = (record.getRetryCount() == null ? 0 : record.getRetryCount()) + 1;
+        record.setRetryCount(newRetryCount);
+        log.debug("增加重试次数: messageId={}, retryCount={}", messageId, newRetryCount);
+        return newRetryCount;
+    }
 }
