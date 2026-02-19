@@ -1,19 +1,14 @@
 package com.ecommerce.kafka.service;
 
-import com.ecommerce.kafka.model.OrderMessage;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
-import org.springframework.beans.factory.annotation.Value;
 import org.springframework.kafka.core.KafkaTemplate;
 import org.springframework.kafka.support.SendResult;
 import org.springframework.scheduling.annotation.Scheduled;
 import org.springframework.stereotype.Service;
 
-import java.time.LocalDateTime;
-import java.time.format.DateTimeFormatter;
 import java.util.*;
 import java.util.concurrent.*;
-import java.util.concurrent.atomic.AtomicInteger;
 
 /**
  * 消息重试服务
@@ -29,9 +24,6 @@ public class MessageRetryService {
     private static final Logger log = LoggerFactory.getLogger(MessageRetryService.class);
 
     private final KafkaTemplate<String, Object> kafkaTemplate;
-
-    @Value("${app.kafka.topic.order:ecommerce-order}")
-    private String orderTopic;
 
     private final Map<String, RetryRecord> retryRecords = new ConcurrentHashMap<>();
     private final DelayQueue<RetryTask> retryQueue = new DelayQueue<>();

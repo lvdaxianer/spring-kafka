@@ -1,7 +1,6 @@
 package com.ecommerce.kafka.service;
 
 import com.ecommerce.kafka.model.OrderMessage;
-import com.ecommerce.kafka.model.OrderStatus;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.beans.factory.annotation.Autowired;

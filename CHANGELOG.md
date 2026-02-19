@@ -6,7 +6,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
+
 ### Changed
+- 完善重试计数功能：实现基于IdempotentManager的消息重试次数管理 (cddd9da)
+
 - 新增并发消费测试验证Kafka高并发处理能力 (f723e15)
 
 ### Changed
